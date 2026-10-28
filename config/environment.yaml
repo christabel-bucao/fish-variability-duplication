@@ -5,6 +5,7 @@ channels:
   - bioconda
 dependencies:
   #- openjdk # To run BRB-seqTools
+  #- r-base=4.2.0
   - r-base=4.1.0
   - r-renv
   - r-markdown
