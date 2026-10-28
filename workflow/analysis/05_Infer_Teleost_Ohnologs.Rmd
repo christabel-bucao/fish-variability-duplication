@@ -1,0 +1,213 @@
+---
+title: "Infer Teleost Ohnologs"
+author: "Bucao, Christabel Floi"
+output: html_document
+date: "`r Sys.Date()`"
+params:
+  ensembl.metadata.path: "../../data/ensembl"
+  ohnologs.curie.path: "../../data/ohnologs_curie"
+  output.rds.path: "../../results/05_Infer_Teleost_Ohnologs"
+---
+
+# Setup {.tabset}
+
+## Parameters
+```{r print-params}
+print(params)
+```
+
+## Libraries
+```{r import-libraries}
+library(dplyr)
+```
+
+## Functions
+```{r source-functions}
+#source("../functions/filter_samples.R")
+```
+
+## Session Info
+```{r print-session-info}
+sessionInfo()
+```
+
+## Data
+
+### Pairwise orthology relations from Ensembl 105
+```{r import-pairwise-orthologs}
+ortho.data <- list()
+
+ortho.data$DRE_LOC <-
+  read.delim(gzfile(file.path(params$ensembl.metadata.path, "DRE_LOC_ortho_Ensembl_105.txt.gz")), 
+             header=TRUE, row.names=NULL, sep="\t")
+ortho.data$DRE_ELU <-
+  read.delim(gzfile(file.path(params$ensembl.metadata.path, "DRE_ELU_ortho_Ensembl_105.txt.gz")), 
+             header=TRUE, row.names=NULL, sep="\t")
+ortho.data$ELU_LOC <-
+  read.delim(gzfile(file.path(params$ensembl.metadata.path, "ELU_LOC_ortho_Ensembl_105.txt.gz")), 
+             header=TRUE, row.names=NULL, sep="\t")
+```
+
+### Teleost ohnologs from Ohnologs v 2.0 (Institut Curie) - accessed Oct 2021
+```{r import-teleost-ohnologs}
+# OHNOLOGS v 2.0 - Institut Curie
+# http://ohnologs.curie.fr/
+ohno.data <- list()
+
+# 3R teleost WGD - intermediate criteria
+ohno.data$intermediate <-
+  read.delim(file.path(params$ohnologs.curie.path,
+                       "DRE_3R_ohno_intermediate_Curie_Oct2021.txt"), 
+             header=TRUE, row.names=NULL, sep="\t")
+
+# 3R teleost WGD - relaxed criteria
+ohno.data$relaxed <-
+  read.delim(file.path(params$ohnologs.curie.path,
+                       "DRE_3R_ohno_relaxed_Curie_Oct2021.txt"), 
+             header=TRUE, row.names=NULL, sep="\t")
+```
+
+
+# Main {.tabset}
+
+
+## Filter 1: Check that gene IDs and gene names match between databases
+```{r filter-1-gene-match}
+# Check which genes in Ohno1 match Ensembl
+check.ohno1 <- ohno.data$relaxed[,c("Ohno1","Symbol1")] %>%
+  dplyr::inner_join(ortho.data$DRE_LOC[,c("Gene.stable.ID","Gene.name")],
+                    by=c("Ohno1"="Gene.stable.ID","Symbol1"="Gene.name")) %>%
+  dplyr::inner_join(ortho.data$DRE_ELU[,c("Gene.stable.ID","Gene.name")],
+                    by=c("Ohno1"="Gene.stable.ID","Symbol1"="Gene.name")) %>%
+  unique()
+
+# Check which genes in Ohno2 match Ensembl
+check.ohno2 <- ohno.data$relaxed[,c("Ohno2","Symbol2")] %>%
+  dplyr::inner_join(ortho.data$DRE_LOC[,c("Gene.stable.ID","Gene.name")],
+                    by=c("Ohno2"="Gene.stable.ID","Symbol2"="Gene.name")) %>%
+  dplyr::inner_join(ortho.data$DRE_ELU[,c("Gene.stable.ID","Gene.name")],
+                    by=c("Ohno2"="Gene.stable.ID","Symbol2"="Gene.name")) %>%
+  unique()
+
+# Merge
+ohno.filter.1 <- ohno.data$relaxed %>%
+  dplyr::filter(Ohno1 %in% check.ohno1$Ohno1) %>%
+  dplyr::filter(Ohno2 %in% check.ohno2$Ohno2)
+```
+
+
+## Filter 2: Filter candidate ohnologs by annotated duplication time (taxon) and gene biotype
+```{r filter-2-duplication-biotype}
+# Filter candidate ohnologs by annotated duplication time (taxon) and gene biotype
+ohno.filter.2 <- ohno.filter.1 %>%
+  dplyr::filter(Duplication.time=="FishWGD" & Gene.type=="protein_coding")
+```
+
+
+## Filter 3: Gar orthologs to zebrafish ohnologs
+```{r filter-3-gar-zebrafish-orthologs}
+ohno.filter.3 <- ohno.filter.2
+
+# Gar ortholog of zebrafish ohnolog 1
+ohno.filter.3$LOC_DRE1 <- apply(ohno.filter.3, MARGIN=1, function(r) {
+  ortho.data$DRE_LOC$Spotted.gar.gene.stable.ID[ortho.data$DRE_LOC$Gene.stable.ID==r[["Ohno1"]]]
+})
+
+# Gar ortholog of zebrafish ohnolog 2
+ohno.filter.3$LOC_DRE2 <- apply(ohno.filter.3, MARGIN=1, function(r) {
+  ortho.data$DRE_LOC$Spotted.gar.gene.stable.ID[ortho.data$DRE_LOC$Gene.stable.ID==r[["Ohno2"]]]
+})
+
+# For each zebrafish (ohno1, ohno2), do gar orthologs match?
+# Is there only one gar ortholog?
+ohno.filter.3$Match_DRE<- apply(ohno.filter.3, MARGIN=1, function(r) {
+  if (length(r[["LOC_DRE1"]]) != length(r[["LOC_DRE2"]])) { FALSE }
+  else { all(r[["LOC_DRE1"]]==r[["LOC_DRE2"]], na.rm=FALSE) }
+})
+
+ohno.filter.3 <- ohno.filter.3 %>%
+  dplyr::filter(Match_DRE==TRUE) %>%
+  dplyr::filter(lengths(LOC_DRE1)==1) %>% # Only one gar ortholog
+  dplyr::filter(lengths(LOC_DRE2)==1) %>%
+  dplyr::filter(LOC_DRE1!="") %>%
+  dplyr::filter(LOC_DRE2!="")
+```
+
+```{r}
+gar.ortho.zebrafish.ohno <- ohno.filter.3[,c("LOC_DRE1","Ohno1","Ohno2","Symbol1","Symbol2")]
+colnames(gar.ortho.zebrafish.ohno) <- c("LOC","DRE1","DRE2","Symbol1","Symbol2")
+
+gar.ortho.zebrafish.ohno$LOC <- as.character(gar.ortho.zebrafish.ohno$LOC)
+
+# How many unique gar genes?
+length(unique(gar.ortho.zebrafish.ohno$LOC))
+```
+
+
+## Filter 4: Pike ohnologs
+```{r filter-4-pike-ohnologs}
+ohno.filter.4 <- ohno.filter.3
+
+# Pike ortholog of zebrafish ohnolog 1
+ohno.filter.4$ELU1 <- apply(ohno.filter.4, MARGIN=1, function(r) {
+  ortho.data$DRE_ELU$Northern.pike.gene.stable.ID[ortho.data$DRE_ELU$Gene.stable.ID==r[["Ohno1"]]]
+})
+
+# Pike ortholog of zebrafish ohnolog 2
+ohno.filter.4$ELU2 <- apply(ohno.filter.4, MARGIN=1, function(r) {
+  ortho.data$DRE_ELU$Northern.pike.gene.stable.ID[ortho.data$DRE_ELU$Gene.stable.ID==r[["Ohno2"]]]
+})
+```
+
+
+## Filter 5: Gar orthologs to pike ohnologs
+```{r filter-5-gar-pike-ohnologs}
+ohno.filter.5 <- ohno.filter.4
+
+ohno.filter.5$LOC_ELU1 <- apply(ohno.filter.5, MARGIN=1, function(r) {
+  ortho.data$ELU_LOC$Spotted.gar.gene.stable.ID[ortho.data$ELU_LOC$Gene.stable.ID==r[["ELU1"]]]
+})
+
+ohno.filter.5$LOC_ELU2 <- apply(ohno.filter.5, MARGIN=1, function(r) {
+  ortho.data$ELU_LOC$Spotted.gar.gene.stable.ID[ortho.data$ELU_LOC$Gene.stable.ID==r[["ELU2"]]]
+})
+
+ohno.filter.5$LOC_ELU1_Uniq <- apply(ohno.filter.5, MARGIN=1, function(r) {
+  unique(r[["LOC_ELU1"]])
+})
+
+ohno.filter.5$LOC_ELU2_Uniq <- apply(ohno.filter.5, MARGIN=1, function(r) {
+  unique(r[["LOC_ELU2"]])
+})
+
+ohno.filter.5$Match_ELU<- apply(ohno.filter.5, MARGIN=1, function(r) {
+  if (length(r[["LOC_ELU1_Uniq"]]) != length(r[["LOC_ELU2_Uniq"]])) { FALSE }
+  else { all(r[["LOC_ELU1_Uniq"]]==r[["LOC_ELU2_Uniq"]], na.rm=FALSE) }
+#  all(r[["LOC_ELU1"]]==r[["LOC_ELU2"]], na.rm=FALSE)
+})
+
+ohno.filter.5 <- ohno.filter.5 %>%
+  dplyr::filter(Match_ELU==TRUE) %>%
+  dplyr::filter(lengths(LOC_ELU1_Uniq)==1) %>%
+  dplyr::filter(LOC_ELU1_Uniq!="")
+```
+
+### Check: Do gar orthologs match?
+```{r check-matching-gar-orthologs}
+all(unlist(ohno.filter.5[["LOC_DRE1"]])==unlist(ohno.filter.5[["LOC_ELU1_Uniq"]]))
+all(unlist(ohno.filter.5[["LOC_DRE2"]])==unlist(ohno.filter.5[["LOC_ELU2_Uniq"]]))
+```
+
+
+# Save
+```{r}
+if (!dir.exists(params$output.rds.path)) { dir.create(params$output.rds.path, showWarnings=FALSE) }
+
+# Filter 3: Gar orthologs to zebrafish ohnologs
+saveRDS(gar.ortho.zebrafish.ohno,
+        file.path(params$output.rds.path, "gar.ortho.zebrafish.ohno.rds"))
+
+write.table(gar.ortho.zebrafish.ohno,
+            file=file.path(params$output.rds.path, "gar.ortho.zebrafish.ohno.csv"),
+            sep=",", quote=FALSE, row.names=FALSE)
+```
