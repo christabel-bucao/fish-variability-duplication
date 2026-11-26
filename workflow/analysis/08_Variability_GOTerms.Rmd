@@ -1,0 +1,955 @@
+---
+title: "GO Term Variability"
+author: "Bucao, Christabel Floi"
+output: html_document
+date: "`r Sys.Date()`"
+params:
+  ensembl.metadata.path: "../../data/ensembl"
+  go.slim.path: "../../data/goslim"
+  input.var.summary.rds.path: "../../results/03_Variability_Plots"
+  input.ohnologs.path: "../../results/05_Infer_Teleost_Ohnologs"
+  output.rds.path: "../../results/08_Variability_GOTerms"
+  out.species: "LOC"
+  size.cutoff: 5
+  n.tissues: 3
+  pvalue.cutoff: 0.05
+  qc1.only: FALSE
+  combat: FALSE
+  set.seed: 12345
+---
+
+# Setup {.tabset}
+
+## Parameters
+```{r print-params}
+print(params)
+```
+
+## Libraries
+```{r import-libraries}
+# ggpmisc requires R 4.2
+packages <- c("dplyr","ggplot2","ggpubr","ggpmisc","plotly")
+
+for (p in packages) {
+  if (!require(p, character.only=TRUE)) {
+    #print(paste("Installing", p))
+    #install.packages(p, character.only=TRUE)
+    #renv::snapshot()
+  }
+  print(paste("Loading", p))
+  library(p, character.only=TRUE)
+}
+```
+
+## Functions
+```{r source-functions}
+source("../functions/helper_functions.R")
+source("../functions/variability_goterms.R")
+```
+
+## Session Info
+```{r print-session-info}
+sessionInfo()
+```
+
+
+## Data
+
+### GO Slim annotations
+```{r import-go-slim-annotation}
+slim.annotation <- list()
+
+# AmiGO 2 - biological process ontology - accessed 15 June 2022
+slim.annotation$amigo.bp <-
+  read.delim(file.path(params$go.slim.path, "AmiGO_GOSlim_BP_Jun2022.tsv"), 
+             header=FALSE, row.names=NULL, sep="\t")
+colnames(slim.annotation$amigo.bp) <- c("GOSlim.Accession", "GOSlim.Description")
+
+# Ensembl 105 - zebrafish GO Slim annotation - accessed 15 June 2022
+slim.annotation$ensembl <- 
+  read.delim(gzfile(file.path(params$go.slim.path, "DRE_GOSlim_Ensembl_105.txt.gz")), 
+             header=TRUE, row.names=NULL, sep="\t") %>%
+  .[!duplicated(.),]
+colnames(slim.annotation$ensembl) <- c("Gene.stable.ID", "GOSlim.Accession", "GOSlim.Description")
+
+# Filter GO Slim annotations retrieved from Ensembl 105
+slim.annotation$ensembl.bp <- slim.annotation$ensembl %>%
+  dplyr::filter(GOSlim.Accession %in% slim.annotation$amigo.bp$GOSlim.Accession) %>%
+  dplyr::filter(GOSlim.Description!="biological_process")
+```
+
+
+### Orthology relations
+```{r import-orthology-relations}
+orthogroups <- list()
+
+# One-to-one orthologs from Ensembl 105
+orthogroups$singletons <-
+  read.delim(gzfile(
+    file.path(params$ensembl.metadata.path, 
+              "LOC_DRE_ELU_ortho_Ensembl_105.txt.gz")), 
+             header=TRUE, row.names=NULL, sep="\t") %>%
+  dplyr::filter(Zebrafish.homology.type=="ortholog_one2one") %>%
+  dplyr::filter(Northern.pike.homology.type=="ortholog_one2one") %>%
+  .[,c("Gene.stable.ID","Zebrafish.gene.stable.ID","Northern.pike.gene.stable.ID")]
+
+colnames(orthogroups$singletons) <- c("LOC","DRE","ELU")
+
+# Filtered teleost ohnologs from 05_Infer_Teleost_Ohnologs.Rmd
+orthogroups$ohnologs <- 
+  readRDS(file.path(params$input.ohnologs.path, "gar.ortho.zebrafish.ohno.rds"))
+```
+
+
+### Expression variability
+```{r import-expression-variability}
+if (!params$combat) {
+  if (!params$qc1.only) {
+    input.path <- file.path(params$input.var.summary.rds.path, "no_combat", "full_qc")    
+  } else {
+    input.path <- file.path(params$input.var.summary.rds.path, "no_combat", "qc1_only")    
+  }
+
+} else {
+  if (!params$qc1.only) {
+    input.path <- file.path(params$input.var.summary.rds.path, "combat", "full_qc")        
+  } else {
+    input.path <- file.path(params$input.var.summary.rds.path, "combat", "qc1_only")    
+  }
+
+}
+
+# Load processed expression variability jackknife results from 03_Variability_Plots.Rmd
+jack.resid.cv.summary <-
+  readRDS(file.path(input.path, paste(params$out.species, "jack.resid.cv.summary.rds", sep="_")))
+
+jack.resid.cv.bind <-
+  readRDS(file.path(input.path, paste(params$out.species, "jack.resid.cv.bind.rds", sep="_")))  
+```
+
+
+# Main {.tabset}
+
+## Initial data processing
+
+### Teleost singletons and ohnologs per GO Slim term
+```{r count-teleost-singletons-ohnologs-per-go-slim-1}
+slim.n <- list()
+
+# Number of zebrafish genes per GO Slim term
+slim.n$bp <- slim.annotation$ensembl.bp %>%
+  dplyr::count(GOSlim.Accession, GOSlim.Description)
+
+# Merge with teleost duplication status
+slim.df <- list()
+slim.df$bp.wgd <- slim.annotation$ensembl.bp
+
+slim.df$bp.wgd$Teleost.Status <-
+  apply(slim.annotation$ensembl.bp, MARGIN=1, function(r) {
+    if (r[["Gene.stable.ID"]] %in% orthogroups$singletons$DRE) { "singleton" }
+    else if (r[["Gene.stable.ID"]] %in% 
+             c(orthogroups$ohnologs$DRE1, orthogroups$ohnologs$DRE2)) { "ohnologs" }
+    else { NA }
+  })
+
+# Complete cases only
+slim.df$bp.wgd <- slim.df$bp.wgd[complete.cases(slim.df$bp.wgd),]
+```
+
+
+```{r count-teleost-singletons-ohnologs-per-go-slim-2}
+# Number of zebrafish genes per GO Slim term and known teleost duplication status
+slim.n$bp.wgd.n <- slim.df$bp.wgd %>%
+  dplyr::count(GOSlim.Accession, GOSlim.Description, Teleost.Status)
+
+# Remove GO Slim terms with number of zebrafish singletons or ohnologs equal to or less than size.cutoff
+slim.n$bp.wgd.n.cutoff <- slim.n$bp.wgd.n %>%
+  dplyr::filter(n>params$size.cutoff) %>%
+  dplyr::group_by(GOSlim.Accession, GOSlim.Description) %>%
+  dplyr::filter(n()>1) %>%
+  dplyr::ungroup()
+
+slim.df$bp.wgd.n.cutoff <- slim.df$bp.wgd %>%
+  dplyr::filter(GOSlim.Description %in% slim.n$bp.wgd.n.cutoff$GOSlim.Description)
+```
+
+
+### Outgroup (gar) expression variability per organ
+```{r retrieve-outgroup-variability-per-organ-1}
+slim.df$bp.wgd.outgroup <- slim.df$bp.wgd.n.cutoff
+
+# Retrieve gar orthologs per zebrafish gene
+slim.df$bp.wgd.outgroup$LOC <-
+  apply(slim.df$bp.wgd.outgroup, MARGIN=1, function(r) {
+    if (r[["Teleost.Status"]]=="singleton") {
+      orthogroups$singletons$LOC[r[["Gene.stable.ID"]]==orthogroups$singletons$DRE]
+    }
+    else if (r[["Teleost.Status"]]=="ohnologs") {
+      orthogroups$ohnologs$LOC[r[["Gene.stable.ID"]]==orthogroups$ohnologs$DRE1 |
+                                 r[["Gene.stable.ID"]]==orthogroups$ohnologs$DRE2]
+    }
+  }) %>%
+  as.character()
+
+# Teleost ohnolog pairs will be orthologous to the same gar gene
+# But we don't want to double count gar orthologs in our analysis
+# So we remove rows with duplicated GO Slim - Teleost Status - LOC
+slim.df$bp.wgd.outgroup.uniq <-
+  slim.df$bp.wgd.outgroup[!duplicated(slim.df$bp.wgd.outgroup[,-1]),]
+```
+
+
+```{r retrieve-outgroup-variability-per-organ-2}
+Tissue <- as.factor(names(jack.resid.cv.summary))
+
+outgroup.var <- 
+  lapply(setNames(levels(Tissue),levels(Tissue)), function(t) {
+    dplyr::inner_join(slim.df$bp.wgd.outgroup.uniq,
+                      jack.resid.cv.summary[[t]][,c("GeneID","Mean_Local_Rank_Log2CV")],
+                      by=c("LOC"="GeneID"))
+  })
+```
+
+
+## Computations
+
+### Mean expression variability per GO Slim term - teleost duplication status
+```{r compute-mean-variability-per-go-slim-wgd-status}
+outgroup.mean.var <-
+  lapply(setNames(levels(Tissue), levels(Tissue)), function(t) {
+    compute_mean_var_per_go_term_wgd_status(
+      uniq.ortho.var=outgroup.var[[t]], 
+      min.size=params$size.cutoff, log2FC=TRUE, term.size=TRUE, prop.ohnologs=TRUE
+    )
+  })
+
+outgroup.mean.var.bind <- outgroup.mean.var %>%
+  dplyr::bind_rows(.id="Tissue")
+```
+
+
+### Median of mean expression variability (across all organs)
+```{r compute-median-mean-variability-across-organs}
+outgroup.mean.var.summary <- outgroup.mean.var.bind %>%
+  dplyr::group_by(GOSlim.Accession, GOSlim.Description) %>%
+  dplyr::summarise(
+    N.Tissues = n(),
+    Median.Mean.Var.Rank.ohnologs = median(Mean.Var.Rank.ohnologs),
+    Median.Mean.Var.Rank.singleton = median(Mean.Var.Rank.singleton),
+    Median.log2FC = median(log2FC)
+  ) %>%
+  dplyr::filter(N.Tissues>=params$n.tissues) %>%
+  dplyr::ungroup()
+```
+
+
+## Plots
+
+### Diagnostic plots {.tabset}
+
+#### LogFC vs GO Slim cluster size
+```{r plot-logfc-vs-go-slim-size}
+# LogFC is the log-ratio of variability of ortho-ohnologs to ortho-singletons
+tissue.colors <- set_tissue_colors()[levels(Tissue)]
+
+ggplot(outgroup.mean.var.bind,
+       aes(x=Size, y=log2FC)) +
+  geom_point(color="slategray") +
+  geom_hline(yintercept=0, linetype=3, size=0.3) +
+  geom_smooth(method="lm", formula=y~x, se=FALSE) +
+  ylim(c(-1.2,1.2)) +
+  stat_cor(method="pearson") +
+  labs(x="Cluster size") +
+  facet_wrap(vars(Tissue)) +
+  theme_bw()
+
+ggplot(outgroup.mean.var.bind,
+       aes(x=Size, y=log2FC, color=Tissue)) +
+  geom_point(alpha=0.6) +
+  scale_color_discrete(type=tissue.colors) +
+  geom_hline(yintercept=0, linetype=3, size=0.3) +
+  ylim(c(-1.2,1.2)) +
+  labs(x="Cluster size") +
+  theme_bw()
+```
+
+
+#### LogFC vs proportion of ortho-ohnologs
+```{r plot-logfc-vs-proportion-orthologs-of-ohnologs}
+ggplot(outgroup.mean.var.bind,
+       aes(x=Prop.ohnologs, y=log2FC)) +
+  geom_point(color="slategray") +
+  geom_hline(yintercept=0, linetype=3, size=0.3) +
+  geom_smooth(method="lm", formula=y~x, se=FALSE) +
+  ylim(c(-1.2,1.2)) +
+  stat_cor(method="pearson") +
+  labs(x="Proportion of orthologs of ohnologs") +
+  facet_wrap(vars(Tissue)) +
+  theme_bw()
+
+ggplot(outgroup.mean.var.bind,
+       aes(x=Prop.ohnologs, y=log2FC, color=Tissue)) +
+  geom_point(alpha=0.6) +
+  scale_color_discrete(type=tissue.colors) +
+  geom_hline(yintercept=0, linetype=3, size=0.3) +
+  ylim(c(-1.2,1.2)) +
+  labs(x="Proportion of orthologs of ohnologs") +
+  theme_bw()
+```
+
+
+#### Variability vs proportion of ortho-ohnologs
+```{r plot-variability-vs-proportion-orthologs-of-ohnologs}
+ggplot(outgroup.mean.var.bind,
+       aes(x=Prop.ohnologs, y=Mean.Var.Rank.singleton)) +
+  geom_point(color="slategray") +
+  geom_hline(yintercept=0.5, linetype=3, size=0.3) +
+  geom_smooth(method="lm", formula=y~x, se=FALSE) +
+  stat_cor(method="pearson") +
+  labs(title="Orthologs of teleost singletons",
+       x="Proportion of orthologs of ohnologs",
+       y="Mean variability rank") +
+  facet_wrap(vars(Tissue)) +
+  theme_bw()
+
+ggplot(outgroup.mean.var.bind,
+       aes(x=Prop.ohnologs, y=Mean.Var.Rank.ohnologs)) +
+  geom_point(color="slategray") +
+  geom_hline(yintercept=0.5, linetype=3, size=0.3) +
+  geom_smooth(method="lm", formula=y~x, se=FALSE) +
+  stat_cor(method="pearson") +
+  labs(title="Orthologs of teleost ohnologs",
+       x="Proportion of orthologs of ohnologs",
+       y="Mean variability rank") +
+  facet_wrap(vars(Tissue)) +
+  theme_bw()
+```
+
+
+### Variability of ortho-ohnologs vs ortho-singletons {.tabset}
+
+#### Tissues considered separately {.tabset}
+
+##### Color = GOSlim.Description {.tabset}
+
+###### Size = cluster size
+```{r plot-variability-separate-tissues-size-ab}
+ggplots <- list("size"=list(), "prop.ohnologs"=list())
+plotlys <- list("size"=list(), "prop.ohnologs"=list())
+
+ggplots$size$ab <- outgroup.mean.var.bind %>%
+  arrange(desc(Size)) %>%
+  mutate(text=paste(Tissue, GOSlim.Accession, GOSlim.Description, 
+                    paste("orthologs of singletons: n = ", Status.Size.singleton, sep=""),
+                    paste("orthologs of ohnologs: n = ", Status.Size.ohnologs,sep=""), sep="\n")) %>%
+  ggplot(aes(x=Mean.Var.Rank.singleton, y=Mean.Var.Rank.ohnologs, 
+             color=GOSlim.Description, size=Size, text=text)) +
+    geom_point(alpha=0.4) +
+    xlim(c(0,1)) +
+    ylim(c(0,1)) +
+    scale_size(range = c(0.1, 12), name="Size") +
+    geom_abline(intercept=0, linetype=3) +
+    labs(title="Mean variability rank",
+         x="Orthologs of teleost singletons",
+         y="Orthologs of teleost ohnologs") +
+    theme_bw()
+
+plotlys$size$ab <- ggplotly(ggplots$size$ab, tooltip="text")
+plotlys$size$ab
+```
+
+
+```{r plot-variability-separate-tissues-size-hv}
+ggplots$size$hv <- outgroup.mean.var.bind %>%
+  arrange(desc(Size)) %>%
+  mutate(text=paste(Tissue, GOSlim.Accession, GOSlim.Description, 
+                    paste("orthologs of singletons: n = ", Status.Size.singleton, sep=""),
+                    paste("orthologs of ohnologs: n = ", Status.Size.ohnologs,sep=""), sep="\n")) %>%
+  ggplot(aes(x=Mean.Var.Rank.singleton, y=Mean.Var.Rank.ohnologs, 
+             color=GOSlim.Description, size=Size, text=text)) +
+    geom_point(alpha=0.4) +
+    xlim(c(0,1)) +
+    ylim(c(0,1)) +
+    scale_size(range = c(0.1, 12), name="Size") +
+    geom_hline(yintercept=0.5, linetype=3, size=0.3) +
+    geom_vline(xintercept=0.5, linetype=3, size=0.3) +
+    labs(title="Mean variability rank",
+         x="Orthologs of teleost singletons",
+         y="Orthologs of teleost ohnologs") +
+    theme_bw()
+
+plotlys$size$hv <- ggplotly(ggplots$size$hv, tooltip="text")
+plotlys$size$hv
+```
+
+###### Size = proportion of orthologs of ohnologs
+
+```{r plot-variability-separate-tissues-proportion-ab, fig.width=15, fig.height=10}
+ggplots$prop.ohnologs$ab <- outgroup.mean.var.bind %>%
+  arrange(desc(Prop.ohnologs)) %>%
+  mutate(text=paste(Tissue, GOSlim.Accession, GOSlim.Description,sep="\n")) %>%
+  #mutate(text=paste(Tissue, GOSlim.Accession, GOSlim.Description, 
+  #                  paste("orthologs of singletons: n = ", Status.Size.singleton, sep=""),
+  #                  paste("orthologs of ohnologs: n = ", Status.Size.ohnologs,sep=""), sep="\n")) %>%
+  ggplot(aes(x=Mean.Var.Rank.singleton, y=Mean.Var.Rank.ohnologs, 
+             color=GOSlim.Description, size=Prop.ohnologs, text=text)) +
+    geom_point(alpha=0.4) +
+    xlim(c(0,1)) +
+    ylim(c(0,1)) +
+    scale_size(range = c(0.1, 5), name="Size") +
+    geom_abline(intercept=0, linetype=3) +
+    labs(title="Mean variability rank",
+         x="Orthologs of teleost singletons",
+         y="Orthologs of teleost ohnologs") +
+    theme_bw()
+
+plotlys$prop.ohnologs$ab <- ggplotly(ggplots$prop.ohnologs$ab, tooltip="text")
+plotlys$prop.ohnologs$ab
+```
+
+
+```{r plot-variability-separate-tissues-proportion-hv}
+ggplots$prop.ohnologs$hv <- outgroup.mean.var.bind %>%
+  arrange(desc(Prop.ohnologs)) %>%
+  mutate(text=paste(Tissue, GOSlim.Accession, GOSlim.Description, 
+                    paste("orthologs of singletons: n = ", Status.Size.singleton, sep=""),
+                    paste("orthologs of ohnologs: n = ", Status.Size.ohnologs,sep=""), sep="\n")) %>%
+  ggplot(aes(x=Mean.Var.Rank.singleton, y=Mean.Var.Rank.ohnologs, 
+             color=GOSlim.Description, size=Prop.ohnologs, text=text)) +
+    geom_point(alpha=0.4) +
+    xlim(c(0,1)) +
+    ylim(c(0,1)) +
+    scale_size(range = c(0.1, 5), name="Size") +
+    geom_hline(yintercept=0.5, linetype=3, size=0.3) +
+    geom_vline(xintercept=0.5, linetype=3, size=0.3) +
+    labs(title="Mean variability rank",
+         x="Orthologs of teleost singletons",
+         y="Orthologs of teleost ohnologs") +
+    theme_bw()
+
+plotlys$prop.ohnologs$hv <- ggplotly(ggplots$prop.ohnologs$hv, tooltip="text")
+plotlys$prop.ohnologs$hv
+```
+
+
+##### Color = broader function categories {.tabset}
+
+###### Terms
+```{r label-broad-functions-1}
+terms <- list()
+
+terms$morphogenesis <-
+  c("cell morphogenesis","cell differentiation","cell population proliferation",
+    "anatomical structure formation involved in morphogenesis",
+    "anatomical structure development","embryo development","growth")
+
+terms$transport <- 
+  c("transport","protein transport","vesicle-mediated transport","transmembrane transport")
+
+terms$organization <-
+  c("cytoskeleton organization","cellular component assembly",
+    "chromosome organization","protein-containing complex assembly",
+    "membrane organization","extracellular matrix organization",
+    "cell junction organization","ribonucleoprotein complex assembly")
+
+terms$metabolic <-
+  c("lipid metabolic process","catabolic process","biosynthetic process",
+    "cellular nitrogen compound metabolic process",
+    "small molecule metabolic process", "carbohydrate metabolic process",
+    "generation of precursor metabolites and energy")
+
+terms$cellular.process <-
+  c("mitotic cell cycle","cell cycle","cell division","cell death", "cell adhesion",
+    "mRNA processing","translation")
+
+terms$system.process <-
+  c("immune system process","circulatory system process",
+    "nervous system process","homeostatic process")
+
+terms$response <-
+  c("response to stress","signal transduction","cell-cell signaling") 
+
+terms$movement <-
+  c("locomotion","cell motility")
+```
+
+
+```{r label-broad-functions-2}
+outgroup.mean.var.bind$Broad.Theme <-
+  vapply(outgroup.mean.var.bind$GOSlim.Description, 
+         FUN.VALUE=character(1), FUN=function(go) {
+    if (go %in% terms$morphogenesis) { "morphogenesis" }
+    else if (go %in% terms$transport) { "transport" }
+    else if (go %in% terms$organization) { "organization" }
+    else if (go %in% terms$metabolic) { "metabolic process" }
+    else if (go %in% terms$cellular.process) { "cellular process" }
+    else if (go %in% terms$system.process) { "system process" }
+    else if (go %in% terms$response) { "response" }
+    else if (go %in% terms$movement) { "movement" }
+    else { "" }
+  })
+```
+
+
+###### Size = cluster size
+```{r plot-variability-separate-tissues-broad-size-ab}
+ggplots.broad <- list("size"=list(), "prop.ohnologs"=list())
+plotlys.broad <- list("size"=list(), "prop.ohnologs"=list())
+
+ggplots.broad$size$ab <- outgroup.mean.var.bind %>%
+  arrange(desc(Size)) %>%
+  mutate(text=paste(Tissue, GOSlim.Accession, GOSlim.Description, 
+                    paste("orthologs of singletons: n = ", Status.Size.singleton, sep=""),
+                    paste("orthologs of ohnologs: n = ", Status.Size.ohnologs,sep=""), sep="\n")) %>%
+  ggplot(aes(x=Mean.Var.Rank.singleton, y=Mean.Var.Rank.ohnologs, 
+             color=Broad.Theme, size=Size, text=text)) +
+    geom_point(alpha=0.4) +
+    xlim(c(0,1)) +
+    ylim(c(0,1)) +
+    scale_size(range = c(0.1, 12), name="Size") +
+    geom_abline(intercept=0, linetype=3) +
+    labs(title="Mean variability rank",
+         x="Orthologs of teleost singletons",
+         y="Orthologs of teleost ohnologs") +
+    theme_bw()
+
+plotlys.broad$size$ab <- ggplotly(ggplots.broad$size$ab, tooltip="text")
+plotlys.broad$size$ab
+```
+
+
+```{r plot-variability-separate-tissues-broad-size-hv}
+ggplots.broad$size$hv <- outgroup.mean.var.bind %>%
+  arrange(desc(Size)) %>%
+  mutate(text=paste(Tissue, GOSlim.Accession, GOSlim.Description, 
+                    paste("orthologs of singletons: n = ", Status.Size.singleton, sep=""),
+                    paste("orthologs of ohnologs: n = ", Status.Size.ohnologs,sep=""), sep="\n")) %>%
+  ggplot(aes(x=Mean.Var.Rank.singleton, y=Mean.Var.Rank.ohnologs, 
+             color=Broad.Theme, size=Size, text=text)) +
+    geom_point(alpha=0.4) +
+    xlim(c(0,1)) +
+    ylim(c(0,1)) +
+    scale_size(range = c(0.1, 12), name="Size") +
+    geom_hline(yintercept=0.5, linetype=3, size=0.3) +
+    geom_vline(xintercept=0.5, linetype=3, size=0.3) +
+    labs(title="Mean variability rank",
+         x="Orthologs of teleost singletons",
+         y="Orthologs of teleost ohnologs") +
+    theme_bw()
+
+plotlys.broad$size$hv <- ggplotly(ggplots.broad$size$hv, tooltip="text")
+plotlys.broad$size$hv
+```
+
+
+###### Size = proportion of orthologs of ohnologs
+```{r plot-variability-separate-tissues-broad-proportion-ab}
+ggplots.broad$prop.ohnologs$ab <- outgroup.mean.var.bind %>%
+  arrange(desc(Prop.ohnologs)) %>%
+  mutate(text=paste(Tissue, GOSlim.Accession, GOSlim.Description, 
+                    paste("orthologs of singletons: n = ", Status.Size.singleton, sep=""),
+                    paste("orthologs of ohnologs: n = ", Status.Size.ohnologs,sep=""), sep="\n")) %>%
+  ggplot(aes(x=Mean.Var.Rank.singleton, y=Mean.Var.Rank.ohnologs, 
+             color=Broad.Theme, size=Prop.ohnologs, text=text)) +
+    geom_point(alpha=0.4) +
+    xlim(c(0,1)) +
+    ylim(c(0,1)) +
+    scale_size(range = c(0.1, 5), name="Size") +
+    geom_abline(intercept=0, linetype=3) +
+    labs(title="Mean variability rank",
+         x="Orthologs of teleost singletons",
+         y="Orthologs of teleost ohnologs") +
+    theme_bw()
+
+plotlys.broad$prop.ohnologs$ab <- ggplotly(ggplots.broad$prop.ohnologs$ab, tooltip="text")
+plotlys.broad$prop.ohnologs$ab
+```
+
+```{r plot-variability-separate-tissues-broad-proportion-hv}
+ggplots.broad$prop.ohnologs$hv <- outgroup.mean.var.bind %>%
+  arrange(desc(Prop.ohnologs)) %>%
+  mutate(text=paste(Tissue, GOSlim.Accession, GOSlim.Description, 
+                    paste("orthologs of singletons: n = ", Status.Size.singleton, sep=""),
+                    paste("orthologs of ohnologs: n = ", Status.Size.ohnologs,sep=""), sep="\n")) %>%
+  ggplot(aes(x=Mean.Var.Rank.singleton, y=Mean.Var.Rank.ohnologs, 
+             color=Broad.Theme, size=Prop.ohnologs, text=text)) +
+    geom_point(alpha=0.4) +
+    xlim(c(0,1)) +
+    ylim(c(0,1)) +
+    scale_size(range = c(0.1, 5), name="Size") +
+    geom_hline(yintercept=0.5, linetype=3, size=0.3) +
+    geom_vline(xintercept=0.5, linetype=3, size=0.3) +
+    labs(title="Mean variability rank",
+         x="Orthologs of teleost singletons",
+         y="Orthologs of teleost ohnologs") +
+    theme_bw()
+
+plotlys.broad$prop.ohnologs$hv <- ggplotly(ggplots.broad$prop.ohnologs$hv, tooltip="text")
+plotlys.broad$prop.ohnologs$hv
+```
+
+
+#### Tissues combined {.tabset}
+```{r label-broad-functions-3}
+outgroup.mean.var.summary <- outgroup.mean.var.summary %>%
+  dplyr::inner_join(
+    outgroup.mean.var.bind[,c("GOSlim.Description","Broad.Theme")],
+    by="GOSlim.Description")
+```
+
+
+```{r plot-variability-combined-tissues-broad-ab}
+ggplots.sum <- list()
+plotlys.sum <- list()
+
+ggplots.sum$ab <- outgroup.mean.var.summary %>%
+  mutate(text=paste(GOSlim.Accession, GOSlim.Description, sep="\n")) %>%
+  ggplot(aes(x=Median.Mean.Var.Rank.singleton, y=Median.Mean.Var.Rank.ohnologs, 
+             color=Broad.Theme, text=text)) +
+    geom_point(alpha=0.6, size=2) +
+    xlim(c(0.2,0.8)) +
+    ylim(c(0.2,0.8)) +
+    geom_abline(intercept=0, linetype=3) +
+    labs(title="Mean variability rank, median across all tissues",
+         x="Orthologs of teleost singletons",
+         y="Orthologs of teleost ohnologs") +
+    theme_bw()
+
+plotlys.sum$ab <- ggplotly(ggplots.sum$ab, tooltip="text")
+plotlys.sum$ab
+```
+
+
+```{r plot-variability-combined-tissues-broad-hv}
+ggplots.sum$hv <- outgroup.mean.var.summary %>%
+  mutate(text=paste(GOSlim.Accession, GOSlim.Description, sep="\n")) %>%
+  ggplot(aes(x=Median.Mean.Var.Rank.singleton, y=Median.Mean.Var.Rank.ohnologs, 
+             color=Broad.Theme, text=text)) +
+    geom_point(alpha=0.6, size=2) +
+    xlim(c(0.2,0.8)) +
+    ylim(c(0.2,0.8)) +
+    geom_hline(yintercept=0.5, linetype=3, size=0.3) +
+    geom_vline(xintercept=0.5, linetype=3, size=0.3) +
+    labs(title="Mean variability rank, median across all tissues",
+         x="Orthologs of teleost singletons",
+         y="Orthologs of teleost ohnologs") +
+    theme_bw()
+
+plotlys.sum$hv <- ggplotly(ggplots.sum$hv, tooltip="text")
+plotlys.sum$hv
+```
+
+
+## Significance testing
+
+```{r}
+outgroup.mean.var.bind.grouped.pvalue <- outgroup.mean.var.bind %>%
+  dplyr::group_by(GOSlim.Accession, GOSlim.Description, Broad.Theme) %>%
+  dplyr::summarise(
+    Median.log2FC = median(log2FC),
+    pvalue = wilcox.test(log2FC, mu=0)$p.value
+  ) %>%
+  dplyr::ungroup()
+
+outgroup.mean.var.bind.grouped.pvalue$adj.pvalue <-
+  p.adjust(outgroup.mean.var.bind.grouped.pvalue$pvalue, method="BH")
+
+outgroup.mean.var.bind.grouped.pvalue.signif <- outgroup.mean.var.bind.grouped.pvalue %>%
+  dplyr::filter(pvalue < params$pvalue.cutoff)
+```
+
+
+```{r}
+outgroup.mean.var.bind.pvalue <- outgroup.mean.var.bind %>%
+  dplyr::left_join(outgroup.mean.var.bind.grouped.pvalue,
+                   by=c("GOSlim.Accession","GOSlim.Description","Broad.Theme"))
+
+## Rearrange by columns
+outgroup.mean.var.bind.pvalue <- outgroup.mean.var.bind.pvalue %>%
+  dplyr::arrange(Broad.Theme, GOSlim.Description, desc(Prop.ohnologs)) 
+
+outgroup.mean.var.bind.grouped.pvalue <- outgroup.mean.var.bind.grouped.pvalue %>%
+  dplyr::arrange(Broad.Theme, GOSlim.Description)
+
+outgroup.mean.var.bind.grouped.pvalue.signif <- outgroup.mean.var.bind.grouped.pvalue.signif %>%
+  dplyr::arrange(Broad.Theme, GOSlim.Description)
+```
+
+
+### Plot
+
+### **Figure 4B**
+```{r fig.width=15, fig.height=18}
+custom_theme <- 
+  theme(title=element_text(size=22),
+        axis.title=element_text(size=22),
+        axis.text.x=element_text(size=16),
+        axis.text.y=element_text(size=18),
+        strip.text=element_text(size=16),
+        legend.title=element_text(size=18),
+        legend.text=element_text(size=16),
+        panel.spacing=unit(1,"lines"))
+
+outgroup.mean.var.bind.pvalue$GOSlim.Description.Wrapped <- 
+  stringr::str_wrap(outgroup.mean.var.bind.pvalue$GOSlim.Description, width=30)
+
+# Add significance level
+outgroup.mean.var.bind.pvalue$signif <-
+  vapply(outgroup.mean.var.bind.pvalue$pvalue, FUN.VALUE=character(1), FUN=function(p) {
+    if (p <= 0.0001) { "****" }
+    else if (p <= 0.001) { "***" }
+    else if (p <= 0.01) { "**" }
+    else if (p <= 0.05) { "*" }
+    else { "" }
+  })
+
+outgroup.mean.var.bind.pvalue %>%
+  ggplot(aes(x=log2FC, y=reorder(GOSlim.Description.Wrapped, desc(pvalue)), fill=pvalue)) +
+    geom_violin(trim=FALSE, alpha=0.8) +
+    geom_boxplot(width=0.2, position=position_dodge(0.9), alpha=0.8) +
+    geom_point(position=position_jitter(width=0.1), alpha=0.6, size=2) +
+    scale_fill_viridis_c(values=scales::rescale(c(0, params$pvalue.cutoff, 1)),
+                        name="p-value", limits=c(0, 1), direction=-1) +
+    geom_vline(xintercept=0, linetype=3) +
+    geom_text(aes(label=signif, x=1), size=8, color="#636363") +
+    facet_wrap(vars(Broad.Theme), scales="free_y", ncol=2) +
+    labs(title="Log-fold change of variability rank by GO term",
+        x="log2 FC (orthologs of ohnologs / orthologs of singletons)",
+        y="GO Term") +
+    theme_bw() +
+    custom_theme
+```
+
+
+## Static plots {.tabset}
+
+### **Figure 4A**
+```{r fig.width=11, fig.height=9}
+custom_theme <- 
+  theme(title=element_text(size=20),
+        axis.title=element_text(size=20),
+        axis.text.x=element_text(size=16),
+        axis.text.y=element_text(size=16),
+        strip.text=element_text(size=16),
+        legend.title=element_text(size=18),
+        legend.text=element_text(size=18),
+        panel.spacing=unit(1,"lines"))
+
+outgroup.mean.var.bind.pvalue %>%
+  ggplot(aes(x=Mean.Var.Rank.singleton, y=Mean.Var.Rank.ohnologs, 
+             fill=Prop.ohnologs, size=Size)) +
+    geom_point(alpha=0.6, shape=21, color="#000000", stroke=1) +
+    scale_fill_viridis_c() +
+    scale_size(range=c(2,10), name="Cluster size") +
+    xlim(c(0,1)) +
+    ylim(c(0,1)) +
+    geom_abline(intercept=0, linetype=3) +
+    geom_smooth(method="lm", formula=y ~ x, se=TRUE, 
+                color="#708090", show.legend=FALSE) +
+    ggpmisc::stat_poly_eq(formula=y ~ x,
+      aes(label=paste(..eq.label.., ..rr.label.., sep = "~~~")),
+      parse=TRUE, label.x=0.1,  label.y=0.9, size=8) +
+    labs(title="Variability rank",
+         x="Orthologs of teleost singletons",
+         y="Orthologs of teleost ohnologs",
+         fill="Proportion",
+         size="Cluster size") +
+    theme_bw() +
+    custom_theme
+
+
+outgroup.mean.var.bind.pvalue %>%
+  ggplot(aes(x=Mean.Var.Rank.singleton, y=Mean.Var.Rank.ohnologs, 
+             fill=Prop.ohnologs, size=Size)) +
+    geom_point(alpha=0.6, shape=21, color="#000000", stroke=1) +
+    scale_fill_viridis_c() +
+    scale_size(range=c(2,10), name="Cluster size") +
+    xlim(c(0.1,0.9)) +
+    ylim(c(0.1,0.9)) +
+    geom_abline(intercept=0, linetype=3) +
+    geom_smooth(method="lm", formula=y ~ x, se=TRUE, 
+                color="#708090", show.legend=FALSE) +
+    ggpmisc::stat_poly_eq(formula=y ~ x,
+      aes(label=paste(..eq.label.., ..rr.label.., sep = "~~~")),
+      parse=TRUE, label.x=0.1,  label.y=0.9, size=8) +
+    labs(title="Variability rank",
+         x="Orthologs of teleost singletons",
+         y="Orthologs of teleost ohnologs",
+         fill="Proportion",
+         size="Cluster size") +
+    theme_bw() +
+    custom_theme
+
+
+outgroup.mean.var.bind.pvalue %>%
+  ggplot(aes(x=Mean.Var.Rank.singleton, y=Mean.Var.Rank.ohnologs, 
+             fill=Size, size=Prop.ohnologs)) +
+    geom_point(alpha=0.6, shape=21, color="#000000", stroke=1) +
+    scale_fill_viridis_c() +
+    scale_size(range=c(2,10), name="Proportion") +
+    xlim(c(0,1)) +
+    ylim(c(0,1)) +
+    geom_abline(intercept=0, linetype=3) +
+    geom_smooth(method="lm", formula=y ~ x, se=TRUE, 
+                color="#708090", show.legend=FALSE) +
+    ggpmisc::stat_poly_eq(formula=y ~ x,
+      aes(label=paste(..eq.label.., ..rr.label.., sep = "~~~")),
+      parse=TRUE, label.x=0.1,  label.y=0.9, size=8) +
+    labs(title="Variability rank",
+         x="Orthologs of teleost singletons",
+         y="Orthologs of teleost ohnologs",
+         fill="Cluster size",
+         size="Proportion") +
+    theme_bw() +
+    custom_theme
+```
+
+
+### **Figure S6**
+```{r fig.width=18, fig.height=9}
+set.seed(params$set.seed)
+term.colors <- sample(colorBlindness::paletteMartin[2:(nrow(outgroup.mean.var.bind.grouped.pvalue.signif)+1)])
+names(term.colors) <- unique(outgroup.mean.var.bind.grouped.pvalue.signif$GOSlim.Description)
+
+outgroup.mean.var.bind.pvalue <- outgroup.mean.var.bind.pvalue %>%
+  dplyr::mutate(
+    Color.Group=ifelse(
+      pvalue < params$pvalue.cutoff,
+      GOSlim.Description, "ns"
+    ))
+outgroup.mean.var.bind.pvalue$Color.Group <-
+  factor(outgroup.mean.var.bind.pvalue$Color.Group, levels=c("ns", names(term.colors)))
+
+
+custom_theme <- 
+  theme(title=element_text(size=22),
+        axis.title=element_text(size=22),
+        axis.text.x=element_text(size=16),
+        axis.text.y=element_text(size=18),
+        strip.text=element_text(size=22),
+        legend.title=element_text(size=18),
+        legend.text=element_text(size=16),
+        panel.spacing=unit(1,"lines"))
+
+
+outgroup.mean.var.bind.pvalue %>%
+  ggplot(aes(x=Mean.Var.Rank.singleton, y=Mean.Var.Rank.ohnologs, 
+             color=Color.Group, size=Size)) +
+    geom_point(aes(shape=Color.Group),
+             alpha=0.4, stroke=0.5) + 
+    scale_color_manual(
+      values=c("ns"="#404040", term.colors),
+      labels=c("ns"="non-significant", names(term.colors)),
+      guide=guide_legend(override.aes=list(alpha=1))) +
+    scale_shape_manual(
+      values=c("ns"=21, setNames(rep(19,length(term.colors)), names(term.colors))), 
+      guide="none") +
+    scale_size(range=c(2, 6), name="Cluster size") +
+    xlim(c(0.1,0.9)) +
+    ylim(c(0.1,0.9)) +
+    facet_wrap(vars(Broad.Theme), ncol=4) +
+    geom_abline(intercept=0, linetype=3) +
+    labs(title="Variability rank",
+         x="Orthologs of teleost singletons",
+         y="Orthologs of teleost ohnologs",
+         color="GO Term",
+         size="Cluster size") +
+    theme_bw() +
+    custom_theme
+
+outgroup.mean.var.bind.pvalue %>%
+  ggplot(aes(x=Mean.Var.Rank.singleton, y=Mean.Var.Rank.ohnologs, 
+             color=Color.Group, size=Size)) +
+    geom_point(aes(shape=Color.Group),
+             alpha=0.4, stroke=0.5) + 
+    scale_color_manual(
+      values=c("ns"="#404040", term.colors),
+      labels=c("ns"="non-significant", names(term.colors)),
+      guide="none") +
+    scale_shape_manual(
+      values=c("ns"=21, setNames(rep(19,length(term.colors)), names(term.colors))), 
+      guide="none") +
+    scale_size(range=c(2, 6), name="Cluster size") +
+    xlim(c(0.1,0.9)) +
+    ylim(c(0.1,0.9)) +
+    facet_wrap(vars(Broad.Theme), ncol=4) +
+    geom_abline(intercept=0, linetype=3) +
+    labs(title="Variability rank",
+         x="Orthologs of teleost singletons",
+         y="Orthologs of teleost ohnologs",
+         color="GO Term",
+         size="Cluster size") +
+    theme_bw() +
+    custom_theme
+
+outgroup.mean.var.bind.pvalue %>%
+  ggplot(aes(x=Mean.Var.Rank.singleton, y=Mean.Var.Rank.ohnologs, 
+             color=Color.Group, size=Prop.ohnologs)) +
+    geom_point(aes(shape=Color.Group),
+             alpha=0.4, stroke=0.5) + 
+    scale_color_manual(
+      values=c("ns"="#404040", term.colors),
+      labels=c("ns"="non-significant", names(term.colors)),
+      guide=guide_legend(override.aes=list(alpha=1))) +
+    scale_shape_manual(
+      values=c("ns"=21, setNames(rep(19,length(term.colors)), names(term.colors))), 
+      guide="none") +
+    scale_size(range=c(2, 6), name="Proportion") +
+    xlim(c(0.1,0.9)) +
+    ylim(c(0.1,0.9)) +
+    facet_wrap(vars(Broad.Theme), ncol=4) +
+    geom_abline(intercept=0, linetype=3) +
+    labs(title="Variability rank",
+         x="Orthologs of teleost singletons",
+         y="Orthologs of teleost ohnologs",
+         size="Proportion",
+         color="GO Term") +
+    theme_bw() +
+   custom_theme
+```
+
+
+# Save
+```{r save-objects}
+if (!params$combat) {
+  if (!params$qc1.only) {
+    output.path <- file.path(params$output.rds.path, "no_combat", "full_qc")    
+  } else {
+    output.path <- file.path(params$output.rds.path, "no_combat", "qc1_only")    
+  }
+
+} else {
+  if (!params$qc1.only) {
+    output.path <- file.path(params$output.rds.path, "combat", "full_qc")        
+  } else {
+    output.path <- file.path(params$output.rds.path, "combat", "qc1_only")    
+  }
+
+}
+
+if (!dir.exists(output.path)) { dir.create(output.path, recursive=TRUE, showWarnings=FALSE) }
+
+
+# Expression variability in the outgroup, per gene and within organ
+saveRDS(outgroup.var, 
+        file.path(output.path, 
+                  paste(params$out.species,"outgroup.var.rds", sep="_")))
+
+# Mean variability rank (in the outgroup) per Tissue - GO Slim - TeleostStatus
+saveRDS(outgroup.mean.var.bind, 
+        file.path(output.path, 
+                  paste(params$out.species,"outgroup.mean.var.bind.rds", sep="_")))
+
+# Mean variability rank summarized across tissues
+saveRDS(outgroup.mean.var.summary, 
+        file.path(output.path, 
+                  paste(params$out.species,"outgroup.mean.var.summary.rds", sep="_")))
+
+# For Figure 4
+saveRDS(outgroup.mean.var.bind.pvalue, 
+        file.path(output.path, 
+                  paste(params$out.species,"outgroup.mean.var.bind.pvalue.rds", sep="_")))
+
+```
+
+
