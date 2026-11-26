@@ -1,0 +1,1033 @@
+---
+title: "Salmonid Ohnolog Retention"
+author: "Bucao, Christabel Floi"
+output: html_document
+date: "`r Sys.Date()`"
+params:
+  ensembl.metadata.path: "../../data/ensembl"
+  input.samples.rds.path: "../../results/01_Filter_Samples"
+  input.var.summary.rds.path: "../../results/03_Variability_Plots"
+  input.expr.specificity.rds.path: "../../results/04_Expression_Specificity"
+  input.ohnologs.path: "../../data/ohnologs_salmonids/Gillard_Groenvold_2021"
+  output.rds.path: "../../results/07_Salmonid_Ohnolog_Retention"
+  species: "ELU"
+  tau.cutoff: 0.30
+  qc1.only: FALSE
+  combat: FALSE  
+---
+
+# Setup {.tabset}
+
+## Parameters
+```{r print-params}
+print(params)
+```
+
+## Libraries
+```{r import-libraries}
+library(dplyr)
+library(ggplot2)
+library(ggpubr)
+library(viridis)
+```
+
+## Functions
+```{r source-functions}
+source("../functions/helper_functions.R")
+source("../functions/annotate_boxplots.R")
+```
+
+## Session Info
+```{r print-session-info}
+sessionInfo()
+```
+
+## Data
+
+### Ensembl - NCBI gene IDs for northern pike
+```{r import-ensembl-ncbi-mapping}
+elu.ids <-
+  read.delim(gzfile(file.path(params$ensembl.metadata.path, "ELU_Ensembl_NCBI.txt.gz")), 
+             header=TRUE, row.names=NULL, sep="\t")  
+colnames(elu.ids) <- c("ELU_Ensembl","NCBI")
+elu.ids$NCBI <- as.character(elu.ids$NCBI)
+```
+
+### Salmonid orthogroups from Gillard, Grønvold et al. 2021
+```{r import-salmonid-orthogroups}
+salmonid.orthogroups <- 
+  readRDS(gzfile(file.path(params$input.ohnologs.path, "N9geneIDtbl.RDS")))
+```
+
+### Expression level
+```{r import-filtered-samples}
+# Load saved data from 01_Filter_Samples.Rmd
+# Normalized by condition
+if (!params$combat) {
+  if (!params$qc1.only) {
+    input.samples.path <- file.path(params$input.samples.rds.path, "no_combat", "full_qc")
+    input.expr.specificity.path <- file.path(params$input.expr.specificity.rds.path, "no_combat", "full_qc")
+    input.var.summary.path <- file.path(params$input.var.summary.rds.path, "no_combat", "full_qc")
+    
+  } else {
+    input.samples.path <- file.path(params$input.samples.rds.path, "no_combat", "qc1_only")
+    input.expr.specificity.path <- file.path(params$input.expr.specificity.rds.path, "no_combat", "qc1_only")
+    input.var.summary.path <- file.path(params$input.var.summary.rds.path, "no_combat", "qc1_only")    
+    
+  }
+} else {
+  if (!params$qc1.only) {
+    input.samples.path <- file.path(params$input.samples.rds.path, "combat", "full_qc")
+    input.expr.specificity.path <- file.path(params$input.expr.specificity.rds.path, "combat", "full_qc")
+    input.var.summary.path <- file.path(params$input.var.summary.rds.path, "combat", "full_qc")   
+    
+  } else {
+    input.samples.path <- file.path(params$input.samples.rds.path, "combat", "qc1_only")
+    input.expr.specificity.path <- file.path(params$input.expr.specificity.rds.path, "combat", "qc1_only")     
+    input.var.summary.path <- file.path(params$input.var.summary.rds.path, "combat", "qc1_only")
+    
+  }
+}
+
+filtered.samples <- 
+  readRDS(file.path(input.samples.path,
+                    paste(params$species, "4_reps_data.conditions.rds", sep="_")))
+```
+
+### Expression specificity
+```{r import-expression-specificity}
+# Load expression specificity computations from 04_Expression_Specificity.Rmd
+#expr.rank.common.top.tau <-
+#  readRDS(file.path(params$input.expr.specificity.rds.path,
+#                    paste(params$species, "expr.rank.common.top.tau.rds", sep="_")))
+
+expr.rank.common.top.tau <-
+  readRDS(file.path(input.expr.specificity.path,
+                    paste(params$species, "filtered.samples.common.rds", sep="_")))
+expr.rank.common.top.tau <- expr.rank.common.top.tau$expr.rank.first
+```
+
+### Expression variability
+```{r import-expression-variability}
+# Load processed expression variability jackknife results from 03_Variability_Plots.Rmd
+jack.resid.cv.summary <-
+  readRDS(file.path(input.var.summary.path, 
+                    paste(params$species, "jack.resid.cv.summary.rds", sep="_")))
+
+jack.resid.cv.bind <-
+  readRDS(file.path(input.var.summary.path, 
+                    paste(params$species, "jack.resid.cv.bind.rds", sep="_")))
+```
+
+
+# Main {.tabset}
+
+## Data pre-processing
+
+### Process NCBI - Ensembl mapping
+```{r}
+elu.ids.complete <- elu.ids[complete.cases(elu.ids),]
+
+# Only one-to-one mapping
+elu.ids.one2one.mapping <- elu.ids.complete[which(!duplicated(elu.ids.complete$NCBI)),]
+elu.ids.one2one.mapping <-
+  elu.ids.one2one.mapping[which(!duplicated(elu.ids.one2one.mapping$ELU_Ensembl)),]
+```
+
+```{r}
+salmonid.orthogroups.mapped <- salmonid.orthogroups %>%
+  dplyr::left_join(elu.ids.one2one.mapping, by=c("Eluc"="NCBI"))
+```
+
+```{r}
+# How many orthogroups have a 1:1 mapping of Ensembl:NCBI IDs for northern pike?
+salmonid.orthogroups.mapped.inner <- salmonid.orthogroups %>%
+  dplyr::inner_join(elu.ids.one2one.mapping, by=c("Eluc"="NCBI"))
+```
+
+### Filter orthogroups from Gillard, Grønvold et al. 2021
+```{r}
+one2one.complete <- salmonid.orthogroups.mapped %>%
+  dplyr::filter(dup_type=="single") %>%
+  #dplyr::filter(N9partial==FALSE) %>%
+  dplyr::filter(N3partial==FALSE) %>%
+  dplyr::filter(!is.na(.$ELU_Ensembl))
+
+ohno.complete <- salmonid.orthogroups.mapped %>%
+  dplyr::filter(dup_type=="duplicate") %>%
+  #dplyr::filter(N9partial==FALSE) %>%
+  dplyr::filter(N3partial==FALSE) %>%
+  dplyr::filter(!is.na(.$ELU_Ensembl))
+```
+
+```{r}
+# Make sure there is no overlap between gene lists
+length(intersect(one2one.complete$ELU_Ensembl, ohno.complete$ELU_Ensembl))
+```
+
+```{r}
+# How many unique pike genes?
+length(unique(one2one.complete$ELU_Ensembl))
+length(unique(ohno.complete$ELU_Ensembl))
+```
+
+
+### Merge expression specificity and variability rank data
+```{r}
+expr.var.tau <- jack.resid.cv.bind %>%
+  dplyr::inner_join(expr.rank.common.top.tau[,c("GeneID","PrimaryTissue","tau")], by="GeneID") %>%
+  split_gonads_df()
+
+# Re-order factor levels
+expr.var.tau$Tissue <- 
+  factor(expr.var.tau$Tissue, 
+         levels=c("brain","eye","gills","pectoral_fin","intestine","kidney",
+                  "liver","heart","muscle","swim_bladder","ovary","testis"))
+```
+
+### Add tissue bias annotation
+```{r}
+# Broadly expressed vs. organ-biased genes only
+expr.var.tau$TissueBias <-
+  apply(expr.var.tau, MARGIN=1, function(r) {
+    if (r[["tau"]] <= params$tau.cutoff) { "broad" }
+    else { "biased" }
+  })
+
+expr.var.tau$TissueBias <- factor(expr.var.tau$TissueBias, levels=c("broad","biased"))
+
+# Broadly expressed, focal-biased, and other-biased genes
+expr.var.tau$TissueBias3 <-
+  apply(expr.var.tau, MARGIN=1, function(r) {
+    if (r[["tau"]] <= params$tau.cutoff) { "broad" }
+    else if (r[["Tissue"]]==r[["PrimaryTissue"]]) { "focal" }
+    else { "other" }
+  })
+
+expr.var.tau$TissueBias3 <- factor(expr.var.tau$TissueBias3, levels=c("broad","focal","other"))
+```
+
+
+## Relationship between gene expression variability in pike and salmonid duplication status
+
+### Subset expression variability data by salmonid duplication status
+```{r}
+# Fully singleton trees
+expr.var.one2one <- expr.var.tau %>%
+  dplyr::filter(Biotype=="protein_coding") %>%
+  dplyr::filter(GeneID %in% one2one.complete$ELU_Ensembl)
+
+expr.var.one2one$SalmonidStatus <- "singleton"
+
+# Fully duplicated in salmonids
+expr.var.ohno <- expr.var.tau %>%
+  dplyr::filter(Biotype=="protein_coding") %>%
+  dplyr::filter(GeneID %in% ohno.complete$ELU_Ensembl)
+
+expr.var.ohno$SalmonidStatus <- "ohnologs"
+
+# Bind for plotting
+expr.var.one2one.ohno <- rbind(expr.var.one2one, expr.var.ohno)
+```
+
+```{r}
+# How many unique genes in each category?
+length(unique(expr.var.one2one$GeneID))
+length(unique(expr.var.one2one$GeneID[expr.var.one2one$Sex=="M"]))
+length(unique(expr.var.one2one$GeneID[expr.var.one2one$Sex=="F"]))
+
+length(unique(expr.var.ohno$GeneID))
+length(unique(expr.var.ohno$GeneID[expr.var.ohno$Sex=="M"]))
+length(unique(expr.var.ohno$GeneID[expr.var.ohno$Sex=="F"]))
+```
+
+
+### Summary
+```{r}
+tissue.bias.status.summary <- 
+  dplyr::count(expr.var.one2one.ohno, Tissue, Sex, TissueBias, SalmonidStatus)
+
+tissue.bias3.status.summary <- 
+  dplyr::count(expr.var.one2one.ohno, Tissue, Sex, TissueBias3, SalmonidStatus)
+```
+
+### Plots
+
+#### Grouped by salmonid duplication status only
+
+##### Expression level
+```{r fig.width = 12, fig.height = 12}
+comparisons <- list(c("ohnologs","singleton"))
+
+ggplot(expr.var.one2one.ohno,
+       aes(x=SalmonidStatus, y=Mean_Mean, fill=SalmonidStatus)) +
+  stat_boxplot(geom='errorbar') +
+  geom_boxplot(notch=TRUE) +
+  stat_summary(fun.data=annotate_n, geom="text", fun=median,
+               position=position_dodge(width=0.75), size=4.5) +
+  #stat_compare_means(aes(label = ..p.signif..), method="wilcox.test") +
+  stat_compare_means(aes(label=..p.signif..),
+                     test="kruskal.test",
+                     comparisons=comparisons,
+                     size=5.5) +
+  ylim(c(0.0,8.5)) +
+  labs(title="Expression level",
+       x="Salmonid status",
+       y="Expression level",
+       fill="Salmonid status") +
+  facet_wrap(vars(Tissue, Sex), nrow=3) +
+  theme_bw() +
+  theme(title=element_text(size=16),
+        axis.text.x=element_text(size=12),
+        axis.title=element_text(size=16),
+        strip.text=element_text(size=14),
+        legend.title=element_text(size=16),
+        legend.text=element_text(size=14))  
+```
+
+##### Log2 CV
+```{r fig.width = 12, fig.height = 12}
+comparisons <- list(c("ohnologs","singleton"))
+
+ggplot(expr.var.one2one.ohno,
+       aes(x=SalmonidStatus, y=Mean_Log2CV, fill=SalmonidStatus)) +
+  stat_boxplot(geom='errorbar') +
+  geom_boxplot(notch=TRUE) +
+  stat_summary(fun.data=annotate_n, geom="text", fun=median,
+               position=position_dodge(width=0.75), size=4.5) +
+  #stat_compare_means(aes(label = ..p.signif..), method="wilcox.test") +
+  stat_compare_means(aes(label=..p.signif..),
+                     test="kruskal.test",
+                     comparisons=comparisons,
+                     size=5.5) +
+  ylim(c(-16.0,4.0)) +  
+  labs(title="Log-coefficient of variation",
+       x="Salmonid status",
+       y="Log2 CV",
+       fill="Salmonid status") +
+  facet_wrap(vars(Tissue, Sex), nrow=3) +
+  theme_bw() +
+  theme(title=element_text(size=16),
+        axis.text.x=element_text(size=12),
+        axis.title=element_text(size=16),
+        strip.text=element_text(size=14),
+        legend.title=element_text(size=16),
+        legend.text=element_text(size=14))  
+```
+
+##### Residual variation
+```{r fig.width = 12, fig.height = 12}
+comparisons <- list(c("ohnologs","singleton"))
+
+ggplot(expr.var.one2one.ohno,
+       aes(x=SalmonidStatus, y=Mean_Resid_Log2CV, fill=SalmonidStatus)) +
+  stat_boxplot(geom='errorbar') +
+  geom_boxplot(notch=TRUE) +
+  stat_summary(fun.data=annotate_n, geom="text", fun=median,
+               position=position_dodge(width=0.75), size=4.5) +
+  #stat_compare_means(aes(label = ..p.signif..), method="wilcox.test") +
+  stat_compare_means(aes(label=..p.signif..),
+                     test="kruskal.test",
+                     comparisons=comparisons,
+                     size=5.5) +
+  ylim(c(-10.0,10.0)) +
+  labs(title="Residual variation",
+       x="Salmonid status",
+       y="Residual variation",
+       fill="Salmonid status") +
+  facet_wrap(vars(Tissue, Sex), nrow=3) +
+  theme_bw() +
+  theme(title=element_text(size=16),
+        axis.text.x=element_text(size=12),
+        axis.title=element_text(size=16),
+        strip.text=element_text(size=14),
+        legend.title=element_text(size=16),
+        legend.text=element_text(size=14))  
+```
+
+##### Variability rank
+```{r fig.width = 12, fig.height = 12}
+comparisons <- list(c("ohnologs","singleton"))
+
+ggplot(expr.var.one2one.ohno,
+       aes(x=SalmonidStatus, y=Mean_Local_Rank_Log2CV, fill=SalmonidStatus)) +
+  stat_boxplot(geom='errorbar') +
+  geom_boxplot(notch=TRUE) +
+  stat_summary(fun.data=annotate_n, geom="text", fun=median,
+               position=position_dodge(width=0.75), size=4.5) +
+  #stat_compare_means(aes(label = ..p.signif..), method="wilcox.test") +
+  stat_compare_means(aes(label=..p.signif..),
+                     test="kruskal.test",
+                     comparisons=comparisons,
+                     size=5.5) +
+  ylim(c(0.0,1.25)) +   
+  labs(title="Variability rank",
+       x="Salmonid status",
+       y="Variability rank",
+       fill="Salmonid status") +
+  facet_wrap(vars(Tissue, Sex), nrow=3) +
+  theme_bw() +
+  theme(title=element_text(size=16),
+        axis.text.x=element_text(size=12),
+        axis.title=element_text(size=16),
+        strip.text=element_text(size=14),
+        legend.title=element_text(size=16),
+        legend.text=element_text(size=14))  
+```
+
+#### Grouped by salmonid duplication status and organ bias (broad vs. biased)
+
+##### Expression level
+```{r fig.width = 12, fig.height = 12}
+comparisons <- list(c("ohnologs.broad", "singleton.broad"),
+                    c("ohnologs.biased", "singleton.biased"))
+
+ggplot(expr.var.one2one.ohno,
+       aes(x=interaction(SalmonidStatus, TissueBias), y=Mean_Mean, fill=SalmonidStatus)) +
+  stat_boxplot(geom='errorbar') +
+  geom_boxplot(notch=TRUE) +
+  stat_summary(fun.data=annotate_n, geom="text", fun=median,
+               position=position_dodge(width=0.75), size=4.5) +
+  #scale_x_discrete("", 
+  #                 limits=c("ohnologs.broad", "singleton.broad", "ohnologs.biased","singleton.biased"),
+  #                 labels=c(rep(c("","broad","","biased",""),2))) +
+  stat_compare_means(aes(label=..p.signif..),
+                     test="kruskal.test",
+                     comparisons=comparisons,
+                     size=5.5) +
+  ylim(c(0.0,10.0)) +  
+  facet_wrap(vars(Tissue, Sex), nrow=3) +
+  labs(title="Expression level", 
+       x="Salmonid status - Organ bias",
+       y="Expression level",
+       fill="Salmonid status") +
+  theme_bw() +
+  theme(title=element_text(size=16),
+        axis.text.x=element_text(size=12, angle=45, vjust=1, hjust=1),
+        axis.title=element_text(size=16),
+        strip.text=element_text(size=14),
+        legend.title=element_text(size=16),
+        legend.text=element_text(size=14))  
+  #theme(axis.text.x=element_text(angle=45, vjust=1, hjust=1))
+```
+
+##### Log2 CV
+```{r fig.width = 12, fig.height = 12}
+comparisons <- list(c("ohnologs.broad", "singleton.broad"),
+                    c("ohnologs.biased", "singleton.biased"))
+
+ggplot(expr.var.one2one.ohno,
+       aes(x=interaction(SalmonidStatus, TissueBias), y=Mean_Log2CV, fill=SalmonidStatus)) +
+  stat_boxplot(geom='errorbar') +
+  geom_boxplot(notch=TRUE) +
+  stat_summary(fun.data=annotate_n, geom="text", fun=median,
+               position=position_dodge(width=0.75), size=4.5) +
+  #scale_x_discrete("", 
+  #                 limits=c("ohnologs.broad", "singleton.broad", "ohnologs.biased","singleton.biased"),
+  #                 labels=c(rep(c("","broad","","biased",""),2))) +
+  stat_compare_means(aes(label=..p.signif..),
+                     test="kruskal.test",
+                     comparisons=comparisons,
+                     size=5.5) +
+  ylim(c(-16.0,4.0)) +  
+  facet_wrap(vars(Tissue, Sex), nrow=3) +
+  labs(title="Log-coefficient of variation", 
+       x="Salmonid status - Organ bias",
+       y="Log2 CV",
+       fill="Salmonid status") +
+  theme_bw() +
+  theme(title=element_text(size=16),
+        axis.text.x=element_text(size=12, angle=45, vjust=1, hjust=1),
+        axis.title=element_text(size=16),
+        strip.text=element_text(size=14),
+        legend.title=element_text(size=16),
+        legend.text=element_text(size=14))  
+  #theme(axis.text.x=element_text(angle=45, vjust=1, hjust=1))
+```
+
+##### Residual variation
+```{r fig.width = 12, fig.height = 12}
+comparisons <- list(c("ohnologs.broad", "singleton.broad"),
+                    c("ohnologs.biased", "singleton.biased"))
+
+ggplot(expr.var.one2one.ohno,
+       aes(x=interaction(SalmonidStatus, TissueBias), y=Mean_Resid_Log2CV, fill=SalmonidStatus)) +
+  stat_boxplot(geom='errorbar') +
+  geom_boxplot(notch=TRUE) +
+  stat_summary(fun.data=annotate_n, geom="text", fun=median,
+               position=position_dodge(width=0.75), size=4.5) +
+  #scale_x_discrete("", 
+  #                 limits=c("ohnologs.broad", "singleton.broad", "ohnologs.biased","singleton.biased"),
+  #                 labels=c(rep(c("","broad","","biased",""),2))) +
+  stat_compare_means(aes(label=..p.signif..),
+                     test="kruskal.test",
+                     comparisons=comparisons,
+                     size=5.5) +
+  ylim(c(-10.0,12.0)) +
+  facet_wrap(vars(Tissue, Sex), nrow=3) +
+  labs(title="Residual variation", 
+       x="Salmonid status - Organ bias",
+       y="Residual variation",
+       fill="Salmonid status") +
+  theme_bw() +
+  theme(title=element_text(size=16),
+        axis.text.x=element_text(size=12, angle=45, vjust=1, hjust=1),
+        axis.title=element_text(size=16),
+        strip.text=element_text(size=14),
+        legend.title=element_text(size=16),
+        legend.text=element_text(size=14))  
+  #theme(axis.text.x=element_text(angle=45, vjust=1, hjust=1))
+```
+
+##### Variability rank
+```{r fig.width = 12, fig.height = 12}
+comparisons <- list(c("ohnologs.broad", "singleton.broad"),
+                    c("ohnologs.biased", "singleton.biased"))
+
+ggplot(expr.var.one2one.ohno,
+       aes(x=interaction(SalmonidStatus, TissueBias), y=Mean_Local_Rank_Log2CV, fill=SalmonidStatus)) +
+  stat_boxplot(geom='errorbar') +
+  geom_boxplot(notch=TRUE) +
+  stat_summary(fun.data=annotate_n, geom="text", fun=median,
+               position=position_dodge(width=0.75), size=4.5) +
+  #scale_x_discrete("", 
+  #                 limits=c("ohnologs.broad", "singleton.broad", "ohnologs.biased","singleton.biased"),
+  #                 labels=c(rep(c("","broad","","biased",""),2))) +
+  stat_compare_means(aes(label=..p.signif..),
+                     test="kruskal.test",
+                     comparisons=comparisons,
+                     size=5.5) +
+  ylim(c(0.0,1.25)) +
+  facet_wrap(vars(Tissue, Sex), nrow=3) +
+  labs(title="Variability rank", 
+       x="Salmonid status - Organ bias",
+       y="Variability rank",
+       fill="Salmonid status") +
+  theme_bw() +
+  theme(title=element_text(size=16),
+        axis.text.x=element_text(size=12, angle=45, vjust=1, hjust=1),
+        axis.title=element_text(size=16),
+        strip.text=element_text(size=14),
+        legend.title=element_text(size=16),
+        legend.text=element_text(size=14))  
+  #theme(axis.text.x=element_text(angle=45, vjust=1, hjust=1))
+```
+
+###### **Figure 2C** - Separated by sex
+```{r fig.width = 18, fig.height = 10}
+comparisons <- list(c("ohnologs.broad", "singleton.broad"),
+                    c("ohnologs.biased", "singleton.biased"))
+
+ggplot(expr.var.one2one.ohno[expr.var.one2one.ohno$Sex=="F",],
+       aes(x=interaction(SalmonidStatus, TissueBias), y=Mean_Local_Rank_Log2CV, fill=SalmonidStatus)) +
+  stat_boxplot(geom='errorbar') +
+  geom_boxplot(notch=TRUE) +
+  stat_summary(fun.data=annotate_n, geom="text", fun=median,
+               position=position_dodge(width=0.75), size=4.5) +
+  #scale_x_discrete("", 
+  #                 limits=c("ohnologs.broad", "singleton.broad", "ohnologs.biased","singleton.biased"),
+  #                 labels=c(rep(c("","broad","","biased",""),2))) +
+  stat_compare_means(aes(label=..p.signif..),
+                     test="kruskal.test",
+                     comparisons=comparisons,
+                     size=5.5) +
+  ylim(c(0.0,1.25)) +
+  facet_wrap(vars(Tissue, Sex), nrow=2, scales="free_y") +
+  labs(title="Northern pike variability rank", 
+       x="Salmonid status - Organ bias",
+       y="Northern pike variability rank",
+       fill="Salmonid status") +
+  theme_bw() +
+  theme(title=element_text(size=16),
+        axis.text.x=element_text(size=12, angle=45, vjust=1, hjust=1),
+        axis.title=element_text(size=16),
+        strip.text=element_text(size=14),
+        legend.title=element_text(size=16),
+        legend.text=element_text(size=14))  
+  #theme(axis.text.x=element_text(angle=45, vjust=1, hjust=1))
+```
+
+```{r fig.width = 21, fig.height = 10}
+comparisons <- list(c("ohnologs.broad", "singleton.broad"),
+                    c("ohnologs.biased", "singleton.biased"))
+
+ggplot(expr.var.one2one.ohno[expr.var.one2one.ohno$Sex=="M",],
+       aes(x=interaction(SalmonidStatus, TissueBias), y=Mean_Local_Rank_Log2CV, fill=SalmonidStatus)) +
+  stat_boxplot(geom='errorbar') +
+  geom_boxplot(notch=TRUE) +
+  stat_summary(fun.data=annotate_n, geom="text", fun=median,
+               position=position_dodge(width=0.75), size=4.5) +
+  #scale_x_discrete("", 
+  #                 limits=c("ohnologs.broad", "singleton.broad", "ohnologs.biased","singleton.biased"),
+  #                 labels=c(rep(c("","broad","","biased",""),2))) +
+  stat_compare_means(aes(label=..p.signif..),
+                     test="kruskal.test",
+                     comparisons=comparisons,
+                     size=5.5) +
+  ylim(c(0.0,1.25)) +
+  facet_wrap(vars(Tissue, Sex), nrow=2, scales="free_y") +
+  labs(title="Northern pike variability rank", 
+       x="Salmonid status - Organ bias",
+       y="Northern pike variability rank",
+       fill="Salmonid status") +
+  theme_bw() +
+  theme(title=element_text(size=16),
+        axis.text.x=element_text(size=12, angle=45, vjust=1, hjust=1),
+        axis.title=element_text(size=16),
+        strip.text=element_text(size=14),
+        legend.title=element_text(size=16),
+        legend.text=element_text(size=14))  
+  #theme(axis.text.x=element_text(angle=45, vjust=1, hjust=1))
+```
+
+
+#### Grouped by salmonid duplication status and organ bias (broad, focal, other)
+```{r}
+# Include only conditions included in expression specificity computations
+Conditions <- levels(as.factor(expr.rank.common.top.tau$PrimaryTissue))
+```
+
+##### Expression level
+```{r fig.width = 15, fig.height = 12}
+comparisons <- list(c("ohnologs.broad", "singleton.broad"),
+                    c("ohnologs.focal", "singleton.focal"),
+                    c("ohnologs.other", "singleton.other"))
+
+ggplot(expr.var.one2one.ohno[expr.var.one2one.ohno$Tissue %in% Conditions,],
+       aes(x=interaction(SalmonidStatus, TissueBias3), y=Mean_Mean, fill=SalmonidStatus)) +
+  stat_boxplot(geom='errorbar') +
+  geom_boxplot(notch=TRUE) +
+  stat_summary(fun.data=annotate_n, geom="text", fun=median,
+               position=position_dodge(width=0.75), size=4.5) +
+  #scale_x_discrete("", 
+  #                 limits=c("ohnologs.broad", "singleton.broad", "ohnologs.biased","singleton.biased"),
+  #                 labels=c(rep(c("","broad","","biased",""),2))) +
+  stat_compare_means(aes(label=..p.signif..),
+                     test="kruskal.test",
+                     comparisons=comparisons,
+                     size=5.5) +
+  ylim(c(0.0,12.0)) +    
+  facet_wrap(vars(Tissue, Sex), nrow=3) +
+  labs(title="Expression level", 
+       x="Salmonid status - Organ bias",
+       y="Expression level",
+       fill="Salmonid status") +
+  theme_bw() +
+  theme(title=element_text(size=16),
+        axis.text.x=element_text(size=12, angle=45, vjust=1, hjust=1),
+        axis.title=element_text(size=16),
+        strip.text=element_text(size=14),
+        legend.title=element_text(size=16),
+        legend.text=element_text(size=14))  
+  #theme(axis.text.x=element_text(angle=45, vjust=1, hjust=1))
+```
+
+##### Log2 CV
+```{r fig.width = 15, fig.height = 12}
+comparisons <- list(c("ohnologs.broad", "singleton.broad"),
+                    c("ohnologs.focal", "singleton.focal"),
+                    c("ohnologs.other", "singleton.other"))
+
+ggplot(expr.var.one2one.ohno[expr.var.one2one.ohno$Tissue %in% Conditions,],
+       aes(x=interaction(SalmonidStatus, TissueBias3), y=Mean_Log2CV, fill=SalmonidStatus)) +
+  stat_boxplot(geom='errorbar') +
+  geom_boxplot(notch=TRUE) +
+  stat_summary(fun.data=annotate_n, geom="text", fun=median,
+               position=position_dodge(width=0.75), size=4.5) +
+  #scale_x_discrete("", 
+  #                 limits=c("ohnologs.broad", "singleton.broad", "ohnologs.biased","singleton.biased"),
+  #                 labels=c(rep(c("","broad","","biased",""),2))) +
+  stat_compare_means(aes(label=..p.signif..),
+                     test="kruskal.test",
+                     comparisons=comparisons,
+                     size=5.5) +
+  ylim(c(-16.0,6.0)) +    
+  facet_wrap(vars(Tissue, Sex), nrow=3) +
+  labs(title="Log-coefficient of variation", 
+       x="Salmonid status - Organ bias",
+       y="Log2 CV",
+       fill="Salmonid status") +
+  theme_bw() +
+  theme(title=element_text(size=16),
+        axis.text.x=element_text(size=12, angle=45, vjust=1, hjust=1),
+        axis.title=element_text(size=16),
+        strip.text=element_text(size=14),
+        legend.title=element_text(size=16),
+        legend.text=element_text(size=14))  
+  #theme(axis.text.x=element_text(angle=45, vjust=1, hjust=1))
+```
+
+##### Residual variation
+```{r fig.width = 15, fig.height = 12}
+comparisons <- list(c("ohnologs.broad", "singleton.broad"),
+                    c("ohnologs.focal", "singleton.focal"),
+                    c("ohnologs.other", "singleton.other"))
+
+ggplot(expr.var.one2one.ohno[expr.var.one2one.ohno$Tissue %in% Conditions,],
+       aes(x=interaction(SalmonidStatus, TissueBias3), y=Mean_Resid_Log2CV, fill=SalmonidStatus)) +
+  stat_boxplot(geom='errorbar') +
+  geom_boxplot(notch=TRUE) +
+  stat_summary(fun.data=annotate_n, geom="text", fun=median,
+               position=position_dodge(width=0.75), size=4.5) +
+  #scale_x_discrete("", 
+  #                 limits=c("ohnologs.broad", "singleton.broad", "ohnologs.biased","singleton.biased"),
+  #                 labels=c(rep(c("","broad","","biased",""),2))) +
+  stat_compare_means(aes(label=..p.signif..),
+                     test="kruskal.test",
+                     comparisons=comparisons,
+                     size=5.5) +
+  ylim(c(-10.0,14.0)) +
+  facet_wrap(vars(Tissue, Sex), nrow=3) +
+  labs(title="Residual variation", 
+       x="Salmonid status - Organ bias",
+       y="Residual variation",
+       fill="Salmonid status") +
+  theme_bw() +
+  theme(title=element_text(size=16),
+        axis.text.x=element_text(size=12, angle=45, vjust=1, hjust=1),
+        axis.title=element_text(size=16),
+        strip.text=element_text(size=14),
+        legend.title=element_text(size=16),
+        legend.text=element_text(size=14))  
+  #theme(axis.text.x=element_text(angle=45, vjust=1, hjust=1))
+```
+
+##### Variability rank
+```{r fig.width = 15, fig.height = 12}
+comparisons <- list(c("ohnologs.broad", "singleton.broad"),
+                    c("ohnologs.focal", "singleton.focal"),
+                    c("ohnologs.other", "singleton.other"))
+
+ggplot(expr.var.one2one.ohno[expr.var.one2one.ohno$Tissue %in% Conditions,],
+       aes(x=interaction(SalmonidStatus, TissueBias3), y=Mean_Local_Rank_Log2CV, fill=SalmonidStatus)) +
+  stat_boxplot(geom='errorbar') +
+  geom_boxplot(notch=TRUE) +
+  stat_summary(fun.data=annotate_n, geom="text", fun=median,
+               position=position_dodge(width=0.75), size=4.5) +
+  #scale_x_discrete("", 
+  #                 limits=c("ohnologs.broad", "singleton.broad", "ohnologs.biased","singleton.biased"),
+  #                 labels=c(rep(c("","broad","","biased",""),2))) +
+  stat_compare_means(aes(label=..p.signif..),
+                     test="kruskal.test",
+                     comparisons=comparisons,
+                     size=5.5) +
+  ylim(c(0.0,1.35)) +
+  facet_wrap(vars(Tissue, Sex), nrow=3) +
+  labs(title="Variability rank", 
+       x="Salmonid status - Organ bias",
+       y="Variability rank",
+       fill="Salmonid status") +
+  theme_bw() +
+  theme(title=element_text(size=16),
+        axis.text.x=element_text(size=12, angle=45, vjust=1, hjust=1),
+        axis.title=element_text(size=16),
+        strip.text=element_text(size=14),
+        legend.title=element_text(size=16),
+        legend.text=element_text(size=14))  
+  #theme(axis.text.x=element_text(angle=45, vjust=1, hjust=1))
+```
+
+### Summarize pairwise comparisons
+
+#### Grouped by salmonid duplication status only
+
+##### Mean variability rank of ortho-ohnologs and ortho-singletons per grouping
+```{r}
+# Define grouping
+grouping <- c("Tissue","Sex")
+
+# Compute mean variability rank of ortho-ohnologs and ortho-singletons
+## Grouped by salmonid duplication status only ('all')
+mean.expr.var.all <- expr.var.one2one.ohno %>%
+  dplyr::group_by(across(c(all_of(grouping),"SalmonidStatus"))) %>%
+  dplyr::summarise(
+    Mean_MeanVarRank=mean(Mean_Local_Rank_Log2CV),
+    SD_MeanVarRank=sd(Mean_Local_Rank_Log2CV) # For calculating effect size
+  ) %>%
+  dplyr::ungroup()
+
+mean.expr.var.all$Tissue <- as.character(mean.expr.var.all$Tissue)
+
+mean.expr.var.all$Tissue[mean.expr.var.all$Tissue=="ovary"] <- "gonads"
+mean.expr.var.all$Tissue[mean.expr.var.all$Tissue=="testis"] <- "gonads" 
+```
+
+##### Effect size
+```{r}
+mean.expr.var.all.ohno <- mean.expr.var.all %>%
+  dplyr::filter(SalmonidStatus=="ohnologs")
+
+mean.expr.var.all.one2one <- mean.expr.var.all %>%
+  dplyr::filter(SalmonidStatus=="singleton")
+
+# Difference between group means
+diff.mean.expr.var.all <-
+  dplyr::inner_join(
+    mean.expr.var.all.ohno[,c(grouping,"Mean_MeanVarRank","SD_MeanVarRank")],
+    mean.expr.var.all.one2one[,c(grouping,"Mean_MeanVarRank","SD_MeanVarRank")],
+    by=grouping,
+    suffix=c("_ohno","_one2one")
+  )
+
+diff.mean.expr.var.all$Diff_VarRank <-
+  diff.mean.expr.var.all$Mean_MeanVarRank_ohno - diff.mean.expr.var.all$Mean_MeanVarRank_one2one
+
+# Effect size (Glass's delta)
+diff.mean.expr.var.all$GlassDelta_VarRank <-
+  diff.mean.expr.var.all$Diff_VarRank / diff.mean.expr.var.all$SD_MeanVarRank_one2one
+```
+
+##### Pairwise Wilcoxon test
+```{r}
+# Define grouping
+grouping <- c("Tissue","Sex")
+
+expr.var.one2one.ohno.join.gonads <- expr.var.one2one.ohno
+expr.var.one2one.ohno.join.gonads$Tissue <-
+  as.character(expr.var.one2one.ohno.join.gonads$Tissue)
+
+expr.var.one2one.ohno.join.gonads$Tissue[
+  expr.var.one2one.ohno.join.gonads$Tissue=="ovary"] <- "gonads"
+expr.var.one2one.ohno.join.gonads$Tissue[
+  expr.var.one2one.ohno.join.gonads$Tissue=="testis"] <- "gonads"
+
+# Wilcoxon test
+mean.expr.var.all.wilcox.df <-
+  compare_means(formula=Mean_Local_Rank_Log2CV~SalmonidStatus,
+                data=expr.var.one2one.ohno.join.gonads,
+                group.by=grouping,
+                method="wilcox.test",
+                p.adjust.method="BH",
+                ref.group="singleton")
+
+# Add effect size
+diff.mean.expr.var.all.wilcox.df <- mean.expr.var.all.wilcox.df %>%
+  dplyr::inner_join(diff.mean.expr.var.all, by=grouping)
+
+# Add missing comparisons (for heatmap visualization)
+diff.mean.expr.var.all.wilcox.complete <- diff.mean.expr.var.all.wilcox.df %>%
+  tidyr::complete(Tissue, Sex)
+```
+
+##### Array heatmap
+```{r fig.height=7, fig.width=3}
+# Reorder factor levels for plotting
+diff.mean.expr.var.all.wilcox.complete$Tissue <-
+  factor(diff.mean.expr.var.all.wilcox.complete$Tissue,
+         levels=c("brain","eye","gills","pectoral_fin","intestine","kidney",
+                  "liver","heart","muscle","swim_bladder","gonads"))
+
+ggplot(diff.mean.expr.var.all.wilcox.complete,
+       aes(x=Sex, y=Tissue, fill=GlassDelta_VarRank)) +
+  geom_tile() +
+  geom_text(data=subset(diff.mean.expr.var.all.wilcox.complete, p.signif!="ns"),
+            aes(label=p.signif, size=5),
+            show.legend=FALSE) +
+  #scale_fill_gradient2(midpoint = 0, 
+  #                     low="darkblue", mid="white", high="darkred") +
+  scale_fill_gradient2(midpoint = 0, limits=c(-0.2,0.4),
+                       low="#00BFC4", mid="#FFFFFF", high="#F8766D") +
+  labs(title="all", x="", y="Organ", fill="Effect size") +
+  #facet_wrap(vars(Sex), ncol=2) +
+  theme_bw() +
+  theme(panel.grid.major=element_blank(),
+        plot.title=element_text(hjust = 0.5))
+```
+
+#### Grouped by salmonid duplication status and tissue bias
+
+##### Mean variability rank of ortho-ohnologs and ortho-singletons per grouping
+```{r}
+# Define grouping
+grouping <- c("Tissue","Sex","TissueBias")
+
+# Compute mean variability rank of ortho-ohnologs and ortho-singletons
+## Grouped by salmonid duplication status and tissue bias ('broad','biased')
+mean.expr.var.bias <- expr.var.one2one.ohno.join.gonads %>%
+  dplyr::group_by(across(c(all_of(grouping),"SalmonidStatus"))) %>%
+  dplyr::summarise(
+    Mean_MeanVarRank=mean(Mean_Local_Rank_Log2CV),
+    SD_MeanVarRank=sd(Mean_Local_Rank_Log2CV) # For calculating effect size
+  ) %>%
+  dplyr::ungroup()
+```
+
+##### Effect size
+```{r}
+mean.expr.var.bias.ohno <- mean.expr.var.bias %>%
+  dplyr::filter(SalmonidStatus=="ohnologs")
+
+mean.expr.var.bias.one2one <- mean.expr.var.bias %>%
+  dplyr::filter(SalmonidStatus=="singleton")
+
+# Difference between group means
+diff.mean.expr.var.bias <-
+  dplyr::inner_join(
+    mean.expr.var.bias.ohno[,c(grouping,"Mean_MeanVarRank","SD_MeanVarRank")],
+    mean.expr.var.bias.one2one[,c(grouping,"Mean_MeanVarRank","SD_MeanVarRank")],
+    by=grouping,
+    suffix=c("_ohno","_one2one")
+  )
+
+diff.mean.expr.var.bias$Diff_VarRank <-
+  diff.mean.expr.var.bias$Mean_MeanVarRank_ohno - diff.mean.expr.var.bias$Mean_MeanVarRank_one2one
+
+# Effect size (Glass's delta)
+diff.mean.expr.var.bias$GlassDelta_VarRank <-
+  diff.mean.expr.var.bias$Diff_VarRank / diff.mean.expr.var.bias$SD_MeanVarRank_one2one
+```
+
+##### Pairwise Wilcoxon test
+```{r}
+# Define grouping
+grouping <- c("Tissue","Sex","TissueBias")
+
+# Wilcoxon test
+mean.expr.var.bias.wilcox.df <-
+  compare_means(formula=Mean_Local_Rank_Log2CV~SalmonidStatus,
+                data=expr.var.one2one.ohno.join.gonads,
+                group.by=grouping,
+                method="wilcox.test",
+                p.adjust.method="BH",
+                ref.group="singleton")
+
+# Add effect size
+diff.mean.expr.var.bias.wilcox.df <- mean.expr.var.bias.wilcox.df %>%
+  dplyr::inner_join(diff.mean.expr.var.bias, by=grouping)
+
+# Add missing comparisons (for heatmap visualization)
+diff.mean.expr.var.bias.wilcox.complete <- diff.mean.expr.var.bias.wilcox.df %>%
+  tidyr::complete(Tissue, Sex, TissueBias)
+```
+
+##### Array heatmap
+```{r fig.height=7, fig.width=4}
+# Reorder factor levels for plotting
+diff.mean.expr.var.bias.wilcox.complete$Tissue <-
+  factor(diff.mean.expr.var.bias.wilcox.complete$Tissue,
+         levels=c("brain","eye","gills","pectoral_fin","intestine","kidney",
+                  "liver","heart","muscle","swim_bladder","gonads"))
+
+ggplot(diff.mean.expr.var.bias.wilcox.complete,
+       aes(x=Sex, y=Tissue, fill=GlassDelta_VarRank)) +
+  geom_tile() +
+  geom_text(data=subset(diff.mean.expr.var.bias.wilcox.complete, p.signif!="ns"),
+            aes(label=p.signif, size=5),
+            show.legend=FALSE) +
+  #scale_fill_gradient2(midpoint=0, 
+  #                     low="darkblue", mid="white", high="darkred") +
+  scale_fill_gradient2(midpoint=0, limits=c(-0.2,0.4),
+                       low="#00BFC4", mid="#FFFFFF", high="#F8766D") +
+  labs(x="", y="Organ", fill="Effect size") +
+  facet_wrap(vars(TissueBias), ncol=2) +
+  theme_bw() +
+  theme(panel.grid.major=element_blank(),
+        plot.title=element_text(hjust = 0.5))
+```
+
+#### Combined heatmaps
+```{r}
+diff.mean.expr.var.all.wilcox.complete$Grouping <- "all"
+diff.mean.expr.var.bias.wilcox.complete$Grouping <- 
+  diff.mean.expr.var.bias.wilcox.complete$TissueBias
+
+diff.mean.expr.var.wilcox.complete <- 
+  dplyr::bind_rows(diff.mean.expr.var.all.wilcox.complete,
+                   diff.mean.expr.var.bias.wilcox.complete)
+
+# Reorder levels (for heatmap visualization)
+diff.mean.expr.var.wilcox.complete$Grouping <-
+  factor(diff.mean.expr.var.wilcox.complete$Grouping, levels=c("broad","biased","all"))
+
+# Reorder factor levels for plotting
+diff.mean.expr.var.wilcox.complete$Tissue <-
+  factor(diff.mean.expr.var.wilcox.complete$Tissue,
+         levels=c("brain","eye","gills","pectoral_fin","intestine","kidney",
+                  "liver","heart","muscle","swim_bladder","gonads"))
+```
+
+
+```{r fig.height=7, fig.width=6}
+ggplot(diff.mean.expr.var.wilcox.complete,
+       aes(x=Sex, y=Tissue, fill=GlassDelta_VarRank)) +
+  geom_tile() +
+  geom_text(data=subset(diff.mean.expr.var.wilcox.complete, p.signif!="ns"),
+            aes(label=p.signif, size=5),
+            show.legend=FALSE) +
+  #scale_fill_gradient2(midpoint=0, 
+  #                     low="darkblue", mid="white", high="darkred") +
+  scale_fill_gradient2(midpoint=0, limits=c(-0.2,0.4),
+                       low="#00BFC4", mid="#FFFFFF", high="#F8766D") +
+  labs(y="Organ", fill="Effect size") +
+  facet_wrap(vars(Grouping), ncol=3) +
+  theme_bw() +
+  theme(panel.grid.major=element_blank(),
+        plot.title=element_text(hjust = 0.5))
+```
+
+##### **Figure 2D*
+```{r fig.height=4, fig.width=9.5}
+ggplot(diff.mean.expr.var.wilcox.complete,
+       aes(x=Tissue, y=Sex, fill=GlassDelta_VarRank)) +
+  geom_tile() +
+  geom_text(data=subset(diff.mean.expr.var.wilcox.complete, p.signif!="ns"),
+            aes(label=p.signif, size=5),
+            show.legend=FALSE) +
+  #scale_fill_gradient2(midpoint = 0, 
+  #                     low="darkblue", mid="white", high="darkred") +
+  scale_fill_gradient2(midpoint = 0, limits=c(-0.2,0.4),
+                       low="#00BFC4", mid="#FFFFFF", high="#F8766D") +
+  labs(x="Organ", y="Sex", fill="Effect size") +
+  facet_wrap(vars(Grouping), nrow=3, strip.position="left") +
+  theme_bw() +
+  theme(panel.grid.major=element_blank(),
+        plot.title=element_text(hjust = 0.5))
+```
+
+
+# Save
+```{r}
+if (!params$combat) {
+  if (!params$qc1.only) {
+    output.path <- file.path(params$output.rds.path, "no_combat", "full_qc")    
+  } else {
+    output.path <- file.path(params$output.rds.path, "no_combat", "qc1_only")    
+  }
+
+} else {
+  if (!params$qc1.only) {
+    output.path <- file.path(params$output.rds.path, "combat", "full_qc")        
+  } else {
+    output.path <- file.path(params$output.rds.path, "combat", "qc1_only")    
+  }
+
+}
+
+if (!dir.exists(output.path)) { dir.create(output.path, recursive=TRUE, showWarnings=FALSE) }
+
+
+# Expression variability analysis split by salmonid duplication status
+saveRDS(expr.var.one2one.ohno,
+        file.path(output.path,
+                  paste(params$species, "expr.var.one2one.ohno",
+                        paste(paste0("tau", params$tau.cutoff), "rds", sep="."), sep="_")))
+saveRDS(expr.var.one2one,
+        file.path(output.path,
+                  paste(params$species, "expr.var.one2one",
+                        paste(paste0("tau", params$tau.cutoff), "rds", sep="."), sep="_")))
+saveRDS(expr.var.ohno,
+        file.path(output.path,
+                  paste(params$species, "expr.var.ohno",
+                        paste(paste0("tau", params$tau.cutoff), "rds", sep="."), sep="_")))
+
+# Effect size
+saveRDS(diff.mean.expr.var.wilcox.complete,
+        file.path(output.path,
+                  paste(params$species, "diff.mean.expr.var.wilcox.complete", 
+                        paste(paste0("tau", params$tau.cutoff), "rds", sep="."), sep="_")))
+
+
+write.table(unique(ohno.complete$ELU_Ensembl),
+            file=file.path(output.path, "pike.ortho.salmonid.ohno.csv"),
+            sep=",", quote=FALSE, col.names=FALSE, row.names=FALSE)
+```
