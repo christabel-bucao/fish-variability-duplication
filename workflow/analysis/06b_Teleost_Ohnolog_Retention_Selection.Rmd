@@ -1,0 +1,657 @@
+---
+title: "Teleost Ohnolog Retention and Selection"
+author: "Bucao, Christabel Floi"
+output: html_document
+date: "`r Sys.Date()`"
+params:
+  selectome.path: "../../data/selectome"
+  input.var.ohnologs.path: "../../results/06_Teleost_Ohnolog_Retention"
+  output.rds.path: "../../results/06b_Teleost_Ohnolog_Retention_Selection"
+  species: "LOC"
+  tau.cutoff: 0.30
+  qc1.only: FALSE
+  combat: FALSE
+  
+---
+
+# Setup {.tabset}
+
+## Parameters
+```{r print-params}
+print(params)
+```
+
+## Libraries
+```{r import-libraries}
+library(dplyr)
+library(ggplot2)
+library(ggpubr)
+```
+
+## Functions
+```{r source-functions}
+source("../functions/annotate_boxplots.R")
+```
+
+## Session Info
+```{r print-session-info}
+sessionInfo()
+```
+
+## Data
+
+### dN/dS from Selectome
+```{r}
+selectome <- 
+  read.delim(file.path(
+    params$selectome.path, 
+    paste(params$species, "protein_coding_Ensembl_105.res.txt", sep="_")),
+    sep="\t")
+colnames(selectome) <- c("GeneID", "TaxID", "Taxon", "qvalue", "LRT", "omega0", "omega2")
+```
+
+
+### Expression variability of ortho-ohnologs and ortho-singletons
+```{r}
+if (!params$combat) {
+  if (!params$qc1.only) {
+    input.path <- file.path(params$input.var.ohnologs.path, "no_combat", "full_qc")    
+  } else {
+    input.path <- file.path(params$input.var.ohnologs.path, "no_combat", "qc1_only")    
+  }
+
+} else {
+  if (!params$qc1.only) {
+    input.path <- file.path(params$input.var.ohnologs.path, "combat", "full_qc")        
+  } else {
+    input.path <- file.path(params$input.var.ohnologs.path, "combat", "qc1_only")    
+  }
+
+}
+
+
+expr.var.ohno <- readRDS(
+  file.path(input.path, 
+            paste(params$species, "expr.var.ohno",
+                  paste(paste0("tau", params$tau.cutoff), "rds", sep="."), sep="_")))
+
+expr.var.one2one <- readRDS(
+  file.path(input.path,
+            paste(params$species, "expr.var.one2one",
+                  paste(paste0("tau", params$tau.cutoff), "rds", sep="."), sep="_"))
+)
+
+expr.var.one2one.ohno <- dplyr::bind_rows(expr.var.one2one, expr.var.ohno)
+```
+
+
+# Main {.tabset}
+
+## Pre-processing
+
+### Merge dN/dS and expression bias
+```{r}
+selectome.one2one <- selectome %>%
+  dplyr::inner_join(
+    dplyr::distinct(expr.var.one2one[,c("GeneID","PrimaryTissue","TissueBias","TeleostStatus")]),
+                    by="GeneID")
+
+selectome.ohno <- selectome %>%
+  dplyr::inner_join(
+    dplyr::distinct(expr.var.ohno[,c("GeneID","PrimaryTissue","TissueBias","TeleostStatus")]),
+    by="GeneID")
+
+selectome.one2one.ohno <- dplyr::bind_rows(selectome.ohno, selectome.one2one)
+```
+
+```{r}
+# Is the gene biased towards expression in the brain?
+selectome.one2one.ohno$TissueBiasBrain <-
+  apply(selectome.one2one.ohno, MARGIN=1, function(r) {
+    if (r[["TissueBias"]]=="biased") {
+      if (r[["PrimaryTissue"]] %in% c("brain")) { "brain" }
+      else { "non-brain" }
+    } else { "broad" }
+  })
+
+selectome.one2one.ohno$TissueBiasBrain <-
+  factor(selectome.one2one.ohno$TissueBiasBrain, levels=c("broad","brain","non-brain"))
+```
+
+
+## dN/dS of ortho-ohnologs and ortho-singletons
+
+### Grouped by expression in the brain
+
+#### Genes with expression level data
+
+#### Genes with expression variability data
+```{r}
+# Which genes have expression variability data in the brain?
+genes.brain <- expr.var.one2one.ohno$GeneID[expr.var.one2one.ohno$Tissue %in% c("brain")]
+
+selectome.one2one.ohno$PresentInBrain <-
+  vapply(selectome.one2one.ohno$GeneID, FUN.VALUE=character(1), FUN=function(g) {
+    if (g %in% genes.brain) { "brain" }
+    else { "non-brain" }
+  })
+```
+
+```{r fig.width = 5, fig.height = 6}
+comparisons <- list(c("ohnologs.brain", "singleton.brain"),
+                    c("ohnologs.non-brain", "singleton.non-brain"))
+
+ggplot(selectome.one2one.ohno,
+       aes(x=interaction(TeleostStatus, PresentInBrain), y=omega0, fill=TeleostStatus)) +
+  stat_boxplot(geom='errorbar') +
+  geom_boxplot(notch=TRUE) +
+  stat_summary(fun.data=annotate_median, geom="text", fun=median,
+               position=position_dodge(width=0.75), size=4.5) +
+  stat_compare_means(aes(label=..p.signif..),
+                     test="kruskal.test",
+                     comparisons=comparisons) +
+  labs(x="Teleost status - Variability data in brain",
+       y="dN/dS",
+       fill="Teleost status") +
+  theme_bw() +
+  theme(axis.text.x=element_text(angle=45, vjust=1, hjust=1))
+```
+
+### Grouped by organ bias (broad, brain, other)
+```{r fig.width = 5, fig.height = 6}
+comparisons <- list(c("ohnologs.broad", "singleton.broad"),
+                    c("ohnologs.brain", "singleton.brain"),
+                    c("ohnologs.non-brain", "singleton.non-brain"))
+
+ggplot(selectome.one2one.ohno,
+       aes(x=interaction(TeleostStatus, TissueBiasBrain), y=omega0, fill=TeleostStatus)) +
+  stat_boxplot(geom='errorbar') +
+  geom_boxplot(notch=TRUE) +
+  stat_summary(fun.data=annotate_median, geom="text", fun=median,
+               position=position_dodge(width=0.75), size=4.5) +
+  stat_compare_means(aes(label=..p.signif..),
+                     test="kruskal.test",
+                     comparisons=comparisons) +
+  labs(x="Teleost status - Organ bias",
+       y="dN/dS",
+       fill="Teleost status") +
+  theme_bw() +
+  theme(axis.text.x=element_text(angle=45, vjust=1, hjust=1))
+```
+
+
+### Grouped by organ bias (broad vs. biased)
+```{r fig.width = 5, fig.height = 6}
+comparisons <- list(c("ohnologs.broad", "singleton.broad"),
+                    c("ohnologs.biased", "singleton.biased"))
+
+ggplot(selectome.one2one.ohno,
+       aes(x=interaction(TeleostStatus, TissueBias), y=omega0, fill=TeleostStatus)) +
+  stat_boxplot(geom='errorbar') +
+  geom_boxplot(notch=TRUE) +
+  stat_summary(fun.data=annotate_median, geom="text", fun=median,
+               position=position_dodge(width=0.75), size=4.5) +
+  stat_compare_means(aes(label=..p.signif..),
+                     test="kruskal.test",
+                     comparisons=comparisons) +
+  labs(x="Teleost status - Organ bias",
+       y="dN/dS",
+       fill="Teleost status") +
+  theme_bw() +
+  theme(axis.text.x=element_text(angle=45, vjust=1, hjust=1))
+```
+
+### Grouped by organ bias and variability category
+
+#### Variability in the brain
+```{r}
+expr.var.one2one.ohno.brain <- expr.var.one2one.ohno %>%
+  dplyr::filter(Tissue=="brain")
+
+selectome.one2one.ohno.brain <- selectome.one2one.ohno %>%
+  dplyr::filter(PresentInBrain=="brain") %>%
+  dplyr::inner_join(
+    expr.var.one2one.ohno.brain[,c("GeneID","Mean_Local_Rank_Log2CV")],
+    by="GeneID")
+
+selectome.one2one.ohno.brain$VarCategory <-
+  apply(selectome.one2one.ohno.brain, MARGIN=1, FUN=function(r) {
+    if (r[["Mean_Local_Rank_Log2CV"]] <= 0.50) { "low" }
+    else { "high" }
+  })
+
+selectome.one2one.ohno.brain$VarCategory <-
+  factor(selectome.one2one.ohno.brain$VarCategory, 
+         levels=c("low","high"))
+```
+
+```{r fig.width = 8, fig.height = 6}
+comparisons <- list(c("ohnologs.broad", "singleton.broad"),
+                    c("ohnologs.brain", "singleton.brain"),
+                    c("ohnologs.non-brain", "singleton.non-brain"))
+
+ggplot(selectome.one2one.ohno.brain,
+       aes(x=interaction(TeleostStatus, TissueBiasBrain), y=omega0, fill=TeleostStatus)) +
+  stat_boxplot(geom='errorbar') +
+  geom_boxplot(notch=TRUE) +
+  stat_summary(fun.data=annotate_n, geom="text", fun=median,
+               position=position_dodge(width=0.75), size=3.5) +
+  stat_compare_means(aes(label=..p.signif..),
+                     test="kruskal.test",
+                     comparisons=comparisons) +
+  facet_wrap(vars(VarCategory), ncol=2) +
+  labs(title="dN/dS grouped by variability rank in the brain",
+       x="Teleost status - Organ bias",
+       y="dN/dS",
+       fill="Teleost status") +
+  theme_bw() +
+  theme(axis.text.x=element_text(angle=45, vjust=1, hjust=1))
+
+ggplot(selectome.one2one.ohno.brain,
+       aes(x=interaction(TeleostStatus, TissueBiasBrain), y=omega0, fill=TeleostStatus)) +
+  stat_boxplot(geom='errorbar') +
+  geom_boxplot(notch=TRUE) +
+  stat_summary(fun.data=annotate_median, geom="text", fun=median,
+               position=position_dodge(width=0.75), size=3.5) +
+  stat_compare_means(aes(label=..p.signif..),
+                     test="kruskal.test",
+                     comparisons=comparisons) +
+  facet_wrap(vars(VarCategory), ncol=2) +
+  labs(title="dN/dS grouped by variability rank in the brain",
+       x="Teleost status - Organ bias",
+       y="dN/dS",
+       fill="Teleost status") +
+  theme_bw() +
+  theme(axis.text.x=element_text(angle=45, vjust=1, hjust=1))
+```
+
+#### Average variability
+```{r}
+med.expr.var.one2one.ohno <- expr.var.one2one.ohno %>%
+  dplyr::group_by(GeneID) %>%
+  dplyr::summarise(
+    MedianVarRank = median(Mean_Local_Rank_Log2CV)
+  ) %>%
+  dplyr::ungroup()
+
+selectome.one2one.ohno.med.var <- selectome.one2one.ohno %>%
+  dplyr::inner_join(med.expr.var.one2one.ohno, by="GeneID")
+
+selectome.one2one.ohno.med.var$MedianVarCategory <-
+  apply(selectome.one2one.ohno.med.var, MARGIN=1, FUN=function(r) {
+    if (r[["MedianVarRank"]] <= 0.50) { "low" }
+    else { "high" }
+  })
+
+selectome.one2one.ohno.med.var$MedianVarCategory <-
+  factor(selectome.one2one.ohno.med.var$MedianVarCategory, 
+         levels=c("low","high"))
+```
+
+#### **Figure 3A**
+```{r fig.width = 14, fig.height = 6}
+#comparisons <- list(c("ohnologs.broad", "singleton.broad"),
+#                    c("ohnologs.brain", "singleton.brain"),
+#                    c("ohnologs.non-brain", "singleton.non-brain"))
+
+comparisons <- list(c("ohnologs.low", "singleton.low"),
+                    c("ohnologs.high", "singleton.high"),
+                    c("ohnologs.low", "ohnologs.high"),
+                    c("singleton.low", "singleton.high"))
+
+ggplot(selectome.one2one.ohno.med.var,
+       aes(x=interaction(TeleostStatus, MedianVarCategory), y=omega0, fill=TeleostStatus)) +
+  stat_boxplot(geom='errorbar') +
+  geom_boxplot(notch=TRUE) +
+  stat_summary(fun.data=annotate_n, geom="text", fun=median,
+               position=position_dodge(width=0.75), size=3.5) +
+  stat_compare_means(aes(label="p"),
+                     test="kruskal.test",
+                     comparisons=comparisons) +
+  geom_hline(yintercept=mean(selectome.one2one.ohno.med.var$omega0), 
+             linetype="dashed") +  
+  facet_wrap(vars(TissueBiasBrain), ncol=3) +
+  labs(title="dN/dS grouped by variability category",
+       x="Teleost status - Variability category",
+       y="dN/dS < 1",
+       fill="Teleost status") +
+  theme_bw() +
+  theme(title=element_text(size=16),
+        axis.text.x=element_text(size=12, angle=45, vjust=1, hjust=1),
+        axis.title=element_text(size=16),
+        strip.text=element_text(size=14),
+        legend.title=element_text(size=16),
+        legend.text=element_text(size=14),
+        panel.spacing=unit(2,"lines"),)
+
+ggplot(selectome.one2one.ohno.med.var,
+       aes(x=interaction(TeleostStatus, MedianVarCategory), y=omega0, fill=TeleostStatus)) +
+  stat_boxplot(geom='errorbar') +
+  geom_boxplot(notch=TRUE) +
+  stat_summary(fun.data=annotate_median, geom="text", fun=median,
+               position=position_dodge(width=0.75), size=3.5) +
+  stat_compare_means(aes(label="p"),
+                     test="kruskal.test",
+                     comparisons=comparisons) +
+  geom_hline(yintercept=mean(selectome.one2one.ohno.med.var$omega0), 
+             linetype="dashed") +
+  facet_wrap(vars(TissueBiasBrain), ncol=3) +
+  labs(title="dN/dS grouped by median variability rank across organs",
+       x="Teleost status - Variability category",
+       y="dN/dS < 1",
+       fill="Teleost status") +
+  theme_bw() +
+  theme(title=element_text(size=16),
+        axis.text.x=element_text(size=12, angle=45, vjust=1, hjust=1),
+        axis.title=element_text(size=16),
+        strip.text=element_text(size=14),
+        legend.title=element_text(size=16),
+        legend.text=element_text(size=14),
+        panel.spacing=unit(2,"lines"))
+```
+
+
+### Grouped by expression in the brain and variability category
+
+#### Average variability
+```{r fig.width = 8, fig.height = 6}
+comparisons <- list(c("ohnologs.brain", "singleton.brain"),
+                    c("ohnologs.non-brain", "singleton.non-brain"),
+                    c("ohnologs.brain","ohnologs.non-brain"),
+                    c("singleton.brain","singleton.non-brain"))
+
+ggplot(selectome.one2one.ohno.med.var,
+       aes(x=interaction(TeleostStatus, PresentInBrain), y=omega0, fill=TeleostStatus)) +
+  stat_boxplot(geom='errorbar') +
+  geom_boxplot(notch=TRUE) +
+  stat_summary(fun.data=annotate_n, geom="text", fun=median,
+               position=position_dodge(width=0.75), size=3.5) +
+  stat_compare_means(aes(label=..p.signif..),
+                     test="kruskal.test",
+                     comparisons=comparisons) +
+  facet_wrap(vars(MedianVarCategory), ncol=2) +
+  labs(title="dN/dS grouped by median variability rank across organs",
+       x="Teleost status - Present in brain?",
+       y="dN/dS",
+       fill="Teleost status") +
+  theme_bw() +
+  theme(axis.text.x=element_text(angle=45, vjust=1, hjust=1))
+
+ggplot(selectome.one2one.ohno.med.var,
+       aes(x=interaction(TeleostStatus, PresentInBrain), y=omega0, fill=TeleostStatus)) +
+  stat_boxplot(geom='errorbar') +
+  geom_boxplot(notch=TRUE) +
+  stat_summary(fun.data=annotate_median, geom="text", fun=median,
+               position=position_dodge(width=0.75), size=3.5) +
+  stat_compare_means(aes(label=..p.signif..),
+                     test="kruskal.test",
+                     comparisons=comparisons) +
+  facet_wrap(vars(MedianVarCategory), ncol=2) +
+  labs(title="dN/dS grouped by median variability rank across organs",
+       x="Teleost status - Present in brain?",
+       y="dN/dS",
+       fill="Teleost status") +
+  theme_bw() +
+  theme(axis.text.x=element_text(angle=45, vjust=1, hjust=1))
+```
+
+Observations:
+(1) Genes with low median variability across organs (rank <= 50) have overall lower dN/dS than genes with high variability (rank > 50)
+(2) Genes expressed in the brain (i.e., with variability data) have overall lower dN/dS than genes not expressed in the brain
+(3) For low variability: No difference in dN/dS between ortho-ohnologs expressed in the brain vs. not expressed in the brain
+(4) For low variability: Lower dN/dS of ortho-ohnologs vs. ortho-singletons holds for both genes expressed in the brain and not expressed in the brain
+(5) For high variability: Ortho-ohnologs expressed in the brain have significantly lower dN/dS than ortho-ohnologs not expressed in the brain
+(6) For high variability: No difference between dN/dS of ortho-ohnologs and ortho-singletons for both genes expressed in the brain and not expressed in the brain
+
+```{r fig.width = 8, fig.height = 6}
+comparisons <- list(c("ohnologs.low", "singleton.low"),
+                    c("ohnologs.high", "singleton.high"),
+                    c("ohnologs.low","ohnologs.high"),
+                    c("singleton.low","singleton.high"))
+
+ggplot(selectome.one2one.ohno.med.var,
+       aes(x=interaction(TeleostStatus, MedianVarCategory), y=omega0, fill=TeleostStatus)) +
+  stat_boxplot(geom='errorbar') +
+  geom_boxplot(notch=TRUE) +
+  stat_summary(fun.data=annotate_n, geom="text", fun=median,
+               position=position_dodge(width=0.75), size=3.5) +
+  stat_compare_means(aes(label=..p.signif..),
+                     test="kruskal.test",
+                     comparisons=comparisons) +
+  facet_wrap(vars(PresentInBrain), ncol=2) +
+  labs(title="dN/dS grouped by presence of expression in the brain",
+       x="Teleost status - Present in brain?",
+       y="dN/dS",
+       fill="Teleost status") +
+  theme_bw() +
+  theme(axis.text.x=element_text(angle=45, vjust=1, hjust=1))
+
+ggplot(selectome.one2one.ohno.med.var,
+       aes(x=interaction(TeleostStatus, MedianVarCategory), y=omega0, fill=TeleostStatus)) +
+  stat_boxplot(geom='errorbar') +
+  geom_boxplot(notch=TRUE) +
+  stat_summary(fun.data=annotate_median, geom="text", fun=median,
+               position=position_dodge(width=0.75), size=3.5) +
+  stat_compare_means(aes(label=..p.signif..),
+                     test="kruskal.test",
+                     comparisons=comparisons) +
+  facet_wrap(vars(PresentInBrain), ncol=2) +
+  labs(title="dN/dS grouped by presence of expression in the brain",
+       x="Teleost status - Present in brain?",
+       y="dN/dS",
+       fill="Teleost status") +
+  theme_bw() +
+  theme(axis.text.x=element_text(angle=45, vjust=1, hjust=1))
+```
+
+
+### ANOVA
+```{r}
+#selectome.one2one.ohno.med.var.anova <- 
+#  aov(omega0 ~ MedianVarRank + PresentInBrain + TeleostStatus, 
+#      data = selectome.one2one.ohno.med.var)
+
+selectome.one2one.ohno.med.var.anova <- 
+  aov(omega0 ~ MedianVarRank*PresentInBrain*TeleostStatus, 
+      data = selectome.one2one.ohno.med.var)
+```
+
+```{r}
+summary(selectome.one2one.ohno.med.var.anova)
+```
+
+
+## Proportion of genes retained in duplicate per organ bias grouping
+
+### Number of orthologs per grouping
+```{r}
+genes.per.grouping <-
+  selectome.one2one.ohno.med.var %>%
+  dplyr::group_by(TissueBiasBrain, MedianVarCategory, TeleostStatus) %>%
+  dplyr::summarise(
+    NGenes = length(unique(GeneID))
+  ) %>%
+  dplyr::ungroup()
+
+genes.per.grouping$TeleostStatus <- factor(genes.per.grouping$TeleostStatus)
+```
+
+### Average dN/dS per gene
+```{r}
+mean.omega0.per.gene <-
+  selectome.one2one.ohno.med.var %>%
+  dplyr::group_by(GeneID) %>%
+  dplyr::summarise(
+    Gene_omega0 = mean(omega0)
+  ) %>%
+  dplyr::ungroup() %>%
+  dplyr::inner_join(
+    selectome.one2one.ohno.med.var[,c("GeneID","TissueBiasBrain",
+                                      "MedianVarRank","MedianVarCategory","TeleostStatus")],
+    by="GeneID") %>%
+  dplyr::distinct()
+```
+
+### Average dN/dS per grouping
+```{r}
+mean.omega0.per.grouping <-
+  mean.omega0.per.gene %>%
+  dplyr::group_by(TissueBiasBrain, MedianVarCategory, TeleostStatus) %>%
+  dplyr::summarise(
+    Mean_omega0 = mean(Gene_omega0)
+  ) %>%
+  dplyr::ungroup()
+```
+
+```{r}
+genes.omega0.per.grouping <-
+  dplyr::inner_join(
+    genes.per.grouping, mean.omega0.per.grouping,
+    by=c("TissueBiasBrain","TeleostStatus","MedianVarCategory")
+  )
+```
+
+### Ratio of number of genes and omega0 of ortho-ohnologs over ortho-singletons
+```{r}
+genes.omega0.per.grouping.ohno <- genes.omega0.per.grouping %>%
+  dplyr::filter(TeleostStatus=="ohnologs")
+
+genes.omega0.per.grouping.one2one <- genes.omega0.per.grouping %>%
+  dplyr::filter(TeleostStatus=="singleton")
+
+prop.genes.omega0.per.grouping <-
+  dplyr::inner_join(
+    genes.omega0.per.grouping.ohno[,c("MedianVarCategory","TissueBiasBrain","NGenes","Mean_omega0")],
+    genes.omega0.per.grouping.one2one[,c("MedianVarCategory","TissueBiasBrain","NGenes","Mean_omega0")],
+    by=c("MedianVarCategory","TissueBiasBrain"),
+    suffix=c("_ohnologs","_singleton"))
+
+
+prop.genes.omega0.per.grouping$NGenes_Ratio <-
+  prop.genes.omega0.per.grouping$NGenes_ohnologs /
+  prop.genes.omega0.per.grouping$NGenes_singleton
+  
+prop.genes.omega0.per.grouping$Mean_omega0_Ratio <-
+  prop.genes.omega0.per.grouping$Mean_omega0_ohnologs /
+  prop.genes.omega0.per.grouping$Mean_omega0_singleton
+  
+prop.genes.omega0.per.grouping <-
+  prop.genes.omega0.per.grouping[,c("MedianVarCategory","TissueBiasBrain",
+                                    "NGenes_ohnologs","NGenes_singleton","NGenes_Ratio",
+                                    "Mean_omega0_ohnologs","Mean_omega0_singleton","Mean_omega0_Ratio")]
+```
+
+### Enrichment of ohnolog retention and reduced dN/dS 
+```{r}
+prop.genes.omega0.per.grouping.low <- prop.genes.omega0.per.grouping %>%
+  dplyr::filter(MedianVarCategory=="low")
+
+prop.genes.omega0.per.grouping.high <- prop.genes.omega0.per.grouping %>%
+  dplyr::filter(MedianVarCategory=="high")
+
+enrichment.retention.omega0 <-
+  dplyr::inner_join(
+    prop.genes.omega0.per.grouping.low[,c("TissueBiasBrain","NGenes_Ratio","Mean_omega0_Ratio")],
+    prop.genes.omega0.per.grouping.high[,c("TissueBiasBrain","NGenes_Ratio","Mean_omega0_Ratio")],
+    by=c("TissueBiasBrain"),
+    suffix=c("_low","_high")
+  )
+
+enrichment.retention.omega0$NGenes_Enrichment <-
+  enrichment.retention.omega0$NGenes_Ratio_high /
+  enrichment.retention.omega0$NGenes_Ratio_low
+
+enrichment.retention.omega0$Mean_omega0_Enrichment <-
+  enrichment.retention.omega0$Mean_omega0_Ratio_high /
+  enrichment.retention.omega0$Mean_omega0_Ratio_low
+  
+enrichment.retention.omega0 <-
+  enrichment.retention.omega0[,c("TissueBiasBrain",
+                                 "NGenes_Ratio_high","NGenes_Ratio_low","NGenes_Enrichment",
+                                 "Mean_omega0_Ratio_high","Mean_omega0_Ratio_low","Mean_omega0_Enrichment")]
+```
+
+
+### Tests for significance
+
+#### Pairwise Chi-squared tests
+```{r}
+TissueBiasBrain <- levels(prop.genes.omega0.per.grouping$TissueBiasBrain)
+
+pairwise.chisq.table <- vector(mode="list",length=3)
+names(pairwise.chisq.table) <- TissueBiasBrain
+
+for (b in TissueBiasBrain) {
+  pairwise.chisq.table[[b]] <-
+    prop.genes.omega0.per.grouping[,c("MedianVarCategory","TissueBiasBrain",
+                                      "NGenes_ohnologs","NGenes_singleton")] %>%
+  dplyr::filter(prop.genes.omega0.per.grouping$TissueBiasBrain==b)
+  
+  pairwise.chisq.table[[b]] <- 
+    pairwise.chisq.table[[b]][,c("MedianVarCategory","NGenes_ohnologs","NGenes_singleton")] %>%
+    tibble::column_to_rownames(var="MedianVarCategory")
+
+  colnames(pairwise.chisq.table[[b]]) <- c("ohnologs","singleton")
+  
+  #pairwise.chisq.table[[b]] <- t(pairwise.chisq.table[[b]])
+}
+```
+
+
+```{r}
+pairwise.chisq <- lapply(setNames(TissueBiasBrain, TissueBiasBrain), function(b) {
+  chisq.test(pairwise.chisq.table[[b]])
+})
+
+pairwise.chisq
+```
+
+##### **Figure 3B**
+```{r}
+print("broad")
+cbind(pairwise.chisq[["broad"]]$observed, pairwise.chisq[["broad"]]$expected)
+
+print("brain")
+cbind(pairwise.chisq[["brain"]]$observed, pairwise.chisq[["brain"]]$expected)
+
+print("non-brain")
+cbind(pairwise.chisq[["non-brain"]]$observed, pairwise.chisq[["non-brain"]]$expected)
+```
+
+
+Observations:
+It looks like there is an enrichment of genes retained in duplicate for brain-biased genes, specifically brain-biased genes with high median variability (rank > 50) across organs 
+
+
+# Save
+```{r}
+if (!params$combat) {
+  if (!params$qc1.only) {
+    output.path <- file.path(params$output.rds.path, "no_combat", "full_qc")    
+  } else {
+    output.path <- file.path(params$output.rds.path, "no_combat", "qc1_only")    
+  }
+
+} else {
+  if (!params$qc1.only) {
+    output.path <- file.path(params$output.rds.path, "combat", "full_qc")        
+  } else {
+    output.path <- file.path(params$output.rds.path, "combat", "qc1_only")    
+  }
+
+}
+
+if (!dir.exists(output.path)) { dir.create(output.path, recursive=TRUE, showWarnings=FALSE) }
+
+saveRDS(pairwise.chisq,
+        file.path(output.path,
+                  paste(params$species, "pairwise.chisq",
+                        paste(paste0("tau", params$tau.cutoff), "rds", sep="."), sep="_")))
+
+saveRDS(selectome.one2one.ohno.med.var,
+        file.path(output.path,
+                  paste(params$species, "selectome.one2one.ohno.med.var",
+                        paste(paste0("tau", params$tau.cutoff), "rds", sep="."), sep="_")))
+
+```
+
