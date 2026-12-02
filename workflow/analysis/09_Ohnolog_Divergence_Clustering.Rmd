@@ -1,0 +1,1315 @@
+---
+title: "Teleost Ohnolog Divergence - Clustering (`r params$in.species`)"
+author: "Bucao, Christabel Floi"
+output: html_document
+date: "`r Sys.Date()`"
+params:
+  ensembl.metadata.path: "../../data/ensembl"
+  input.expr.specificity.rds.path: "../../results/04_Expression_Specificity"
+  input.ohnologs.path: "../../results/05_Infer_Teleost_Ohnologs"
+  input.var.ohnologs.path: "../../results/06_Teleost_Ohnolog_Retention"
+  output.rds.path: "../../results/09_Ohnolog_Divergence_Clustering"
+  in.species: "DRE"
+  out.species: "LOC"
+  set.seed: 12345
+  tau.cutoff: 0.30
+  qc1.only: FALSE
+  combat: FALSE
+---
+
+# Setup {.tabset}
+
+## Parameters
+```{r print-params}
+print(params)
+```
+
+## Libraries
+```{r import-libraries}
+packages <- c("dplyr","tidyr","coseq","ggplot2","ggpubr","ggtext","matrixStats")
+
+for (p in packages) {
+  if (!require(p, character.only=TRUE)) {
+    print(paste("Installing", p))
+    install.packages(p, character.only=TRUE)
+    renv::snapshot()
+  }
+  print(paste("Loading", p))
+  library(p, character.only=TRUE)
+}
+```
+
+## Functions
+```{r source-functions}
+source("../functions/helper_functions.R")
+source("../functions/annotate_boxplots.R")
+```
+
+## Session Info
+```{r print-session-info}
+sessionInfo()
+```
+
+## Data
+
+### One-to-one orthologs from Ensembl 105
+```{r import-one2one-orthologs}
+one2one.ortho <-
+    read.delim(gzfile(file.path(params$ensembl.metadata.path, "LOC_DRE_ELU_ortho_Ensembl_105.txt.gz")), 
+             header=TRUE, row.names=NULL, sep="\t") %>%
+  dplyr::filter(Zebrafish.homology.type=="ortholog_one2one") %>%
+  dplyr::filter(Northern.pike.homology.type=="ortholog_one2one") %>%
+  .[,c("Gene.stable.ID","Zebrafish.gene.stable.ID","Northern.pike.gene.stable.ID")]
+
+colnames(one2one.ortho) <- c("LOC","DRE","ELU")
+```
+
+
+### Gar orthologs to zebrafish ohnologs
+```{r import-gar-ortho-zebrafish-ohno}
+gar.zebrafish.triplets <- readRDS(
+  file.path(params$input.ohnologs.path, "gar.ortho.zebrafish.ohno.rds")
+)
+gar.zebrafish.triplets$LOC <- as.character(gar.zebrafish.triplets$LOC)
+```
+
+
+### Mean expression levels
+```{r import-expression-specificity}
+# Load expression specificity computations from 04_Expression_Specificity.Rmd
+# Set output directory
+if (!params$combat) {
+  if (!params$qc1.only) {
+    basedir <- file.path("no_combat","full_qc")
+    input.expr.specificity.path <- file.path(params$input.expr.specificity.rds.path, basedir)
+    
+  } else {
+    basedir <- file.path("no_combat", "qc1_only")
+    input.expr.specificity.path <- file.path(params$input.expr.specificity.rds.path, basedir)
+    
+  }
+} else {
+  if (!params$qc1.only) {
+    basedir <- file.path("combat", "full_qc")
+    input.expr.specificity.path <- file.path(params$input.expr.specificity.rds.path, basedir)
+    
+  } else {
+    basedir <- file.path("combat", "qc1_only")
+    input.expr.specificity.path <- file.path(params$input.expr.specificity.rds.path, basedir)     
+    
+  }
+}
+
+
+## WGD in-group
+samples.common.in <- readRDS(
+  file.path(input.expr.specificity.path,
+            paste(params$in.species, "filtered.samples.common.rds", sep="_")))
+
+## WGD outgroup
+samples.common.out <- readRDS(
+  file.path(input.expr.specificity.path, 
+            paste(params$out.species, "filtered.samples.common.rds", sep="_")))
+
+```
+
+
+### Expression variability of gar ortho-ohnologs with organ-biased expression
+```{r}
+input.var.ohnologs.path <- file.path(params$input.var.ohnologs.path, basedir)
+
+# Add tau cutoff
+gar.expr.var.ohno <- readRDS(
+  file.path(input.var.ohnologs.path,
+            paste(params$out.species, "expr.var.ohno", 
+                  paste0("tau", params$tau.cutoff, ".rds"), sep="_")))
+```
+
+
+# Main {.tabset}
+
+## Identify major and minor ohnolog based on summed expression across organs
+
+### Summed expression across organs
+```{r}
+common.conditions <- 
+  intersect(colnames(samples.common.in$mean.expr), colnames(samples.common.out$mean.expr))
+
+# Mean expression matrix for ohnolog 1 and ohnolog 2
+mean.expr.ohno1 <- 
+  samples.common.in$mean.expr[
+    rownames(samples.common.in$mean.expr) %in% gar.zebrafish.triplets$DRE1, common.conditions]
+mean.expr.ohno2 <- 
+  samples.common.in$mean.expr[
+    rownames(samples.common.in$mean.expr) %in% gar.zebrafish.triplets$DRE2, common.conditions]
+
+# Sum of mean expression
+sum.mean.expr.ohno1 <- rowSums(mean.expr.ohno1)
+sum.mean.expr.ohno2 <- rowSums(mean.expr.ohno2)
+
+gar.zebrafish.triplets.expr <- gar.zebrafish.triplets
+
+gar.zebrafish.triplets.expr$Sum_DRE1 <-
+  vapply(gar.zebrafish.triplets.expr$DRE1, FUN.VALUE=numeric(1), FUN=function(g) {
+    sum.mean.expr.ohno1[g]
+  })
+
+gar.zebrafish.triplets.expr$Sum_DRE2 <-
+  vapply(gar.zebrafish.triplets.expr$DRE2, FUN.VALUE=numeric(1), FUN=function(g) {
+    sum.mean.expr.ohno2[g]
+  })
+
+# Complete cases
+gar.expr.var.ohno.complete <- gar.expr.var.ohno %>%
+  dplyr::filter(GeneID %in% gar.zebrafish.triplets.expr$LOC) %>%
+  dplyr::filter(Tissue %in% common.conditions)
+
+gar.zebrafish.triplets.expr.complete <-
+  gar.zebrafish.triplets.expr[complete.cases(gar.zebrafish.triplets.expr),] %>%
+  dplyr::filter(LOC %in% gar.expr.var.ohno.complete$GeneID)
+
+gar.expr.var.ohno.complete <- gar.expr.var.ohno.complete %>%
+  dplyr::filter(GeneID %in% gar.zebrafish.triplets.expr.complete$LOC)
+```
+
+
+### Major and minor ohnolog
+```{r}
+gar.zebrafish.triplets.expr.complete$Major <-
+  apply(gar.zebrafish.triplets.expr.complete, MARGIN=1, function(r) {
+    if (r["Sum_DRE1"] >= r["Sum_DRE2"]) { r["DRE1"] }
+    else { r["DRE2"] }
+  })
+
+gar.zebrafish.triplets.expr.complete$Minor <-
+  apply(gar.zebrafish.triplets.expr.complete, MARGIN=1, function(r) {
+    if (r["Sum_DRE1"] >= r["Sum_DRE2"]) { r["DRE2"] }
+    else { r["DRE1"] }
+  })
+```
+
+
+### Organ bias in gar
+```{r}
+gar.zebrafish.triplets.expr.complete$LOC_PrimaryTissue <-
+  vapply(gar.zebrafish.triplets.expr.complete$LOC, FUN.VALUE=character(1), FUN=function(g) {
+    unique(gar.expr.var.ohno.complete$PrimaryTissue[gar.expr.var.ohno.complete$GeneID==g])
+  })
+
+gar.zebrafish.triplets.expr.complete$LOC_TissueBias <-
+  vapply(gar.zebrafish.triplets.expr.complete$LOC, FUN.VALUE=character(1), FUN=function(g) {
+    unique(as.character(gar.expr.var.ohno.complete$TissueBias[gar.expr.var.ohno.complete$GeneID==g]))
+  })
+```
+
+
+### Expression of major ohnolog over total expression
+```{r}
+# Mean expression matrix for major and minor ohnologs
+mean.expr.major <- 
+  samples.common.in$mean.expr[
+    rownames(samples.common.in$mean.expr) %in% gar.zebrafish.triplets.expr.complete$Major, common.conditions]
+
+mean.expr.minor <-
+  samples.common.in$mean.expr[
+    rownames(samples.common.in$mean.expr) %in% gar.zebrafish.triplets.expr.complete$Minor, common.conditions]
+
+## Make sure rows match
+mean.expr.major <- mean.expr.major[gar.zebrafish.triplets.expr.complete$Major,]
+mean.expr.minor <- mean.expr.minor[gar.zebrafish.triplets.expr.complete$Minor,]
+
+# Proportion of expression of major ohnolog
+prop.expr.major <- mean.expr.major / (mean.expr.major + mean.expr.minor)
+prop.expr.major.complete <- prop.expr.major[complete.cases(prop.expr.major),]
+
+
+```
+
+
+## Sort by organ expression rank in major ohnolog
+
+### Ranked by mean expression level
+
+#### Organ expression rank
+```{r}
+# Rank organs by mean expression in major ohnolog
+expr.rank.major <-
+  t(apply(-mean.expr.major, MARGIN=1, rank, ties.method="random")) %>% # Simplifies handling of ties
+  as.data.frame() %>%
+  tibble::rownames_to_column(var="GeneID") %>%
+  dplyr::filter(GeneID %in% rownames(prop.expr.major.complete))
+
+expr.rank.major.pivot.long <- as.data.frame(expr.rank.major) %>%
+  tidyr::pivot_longer(cols=any_of(colnames(mean.expr.major)),
+                      names_to="Tissue", values_to="ExpRank")
+
+expr.rank.major.pivot.wide <- expr.rank.major.pivot.long %>%
+  tidyr::pivot_wider(id_cols=GeneID, names_from=ExpRank, values_from=Tissue)
+
+expr.rank.major.pivot.wide <- 
+  expr.rank.major.pivot.wide[,c("GeneID",as.character(seq(1:length(common.conditions))))] %>%
+  tibble::column_to_rownames("GeneID")
+```
+
+
+#### Proportion of expression of major ohnolog
+```{r}
+prop.expr.groupby.expr.rank.major <- matrix(
+  nrow=nrow(expr.rank.major.pivot.wide), ncol=ncol(mean.expr.major), 
+  dimnames=list(rownames(expr.rank.major.pivot.wide), as.character(seq(1:length(common.conditions)))))
+
+for (g in rownames(prop.expr.groupby.expr.rank.major)) {
+  for (c in colnames(prop.expr.groupby.expr.rank.major)) {
+    prop.expr.groupby.expr.rank.major[[g,c]] <- prop.expr.major.complete[g,expr.rank.major.pivot.wide[g,c]]
+  }
+}
+
+colnames(prop.expr.groupby.expr.rank.major) <- formatC(seq(1:length(common.conditions)), width=2, format="d", flag="0")
+```
+
+
+### Ranked by proportion of expression
+
+#### Organ expression rank
+```{r}
+# Rank organs by expression proportion in major ohnlog
+prop.expr.rank.major <-
+  t(apply(-prop.expr.major.complete, MARGIN=1, rank, ties.method="random")) %>% # Simplifies handling of ties
+  as.data.frame() %>%
+  tibble::rownames_to_column(var="GeneID") %>%
+  dplyr::filter(GeneID %in% expr.rank.major$GeneID)
+
+prop.expr.rank.major.pivot.long <- as.data.frame(prop.expr.rank.major) %>%
+  tidyr::pivot_longer(cols=any_of(colnames(prop.expr.major.complete)),
+                      names_to="Tissue", values_to="PropExpRank")
+
+prop.expr.rank.major.pivot.wide <- prop.expr.rank.major.pivot.long %>%
+  tidyr::pivot_wider(id_cols=GeneID, names_from=PropExpRank, values_from=Tissue)
+
+prop.expr.rank.major.pivot.wide <- 
+  prop.expr.rank.major.pivot.wide[,c("GeneID",as.character(seq(1:length(common.conditions))))] %>%
+  tibble::column_to_rownames("GeneID")
+```
+
+
+#### Proportion of expression of major ohnolog
+```{r}
+prop.expr.groupby.prop.rank.major <- matrix(
+  nrow=nrow(prop.expr.rank.major.pivot.wide), ncol=ncol(prop.expr.major.complete), 
+  dimnames=list(rownames(prop.expr.rank.major.pivot.wide), seq(1:length(common.conditions))))
+
+for (g in rownames(prop.expr.groupby.prop.rank.major)) {
+  for (c in colnames(prop.expr.groupby.prop.rank.major)) {
+    prop.expr.groupby.prop.rank.major[[g,c]] <- prop.expr.major.complete[g,prop.expr.rank.major.pivot.wide[g,c]]
+  }
+}
+
+colnames(prop.expr.groupby.prop.rank.major) <- formatC(seq(1:length(common.conditions)), width=2, format="d", flag="0")
+
+prop.expr.groupby.prop.rank.major.pivot.long <- 
+  data.frame("GeneID"=rownames(prop.expr.groupby.prop.rank.major),
+             prop.expr.groupby.prop.rank.major, check.names=FALSE) %>%
+  tidyr::pivot_longer(cols=any_of(colnames(prop.expr.groupby.prop.rank.major)),
+                      names_to="OrganRank", values_to="PropExp")
+
+
+```
+
+
+### Organ rank by mean expression
+
+#### k-means clustering
+```{r}
+coseq.prop.expr.groupby.expr.rank <-
+  coseq(prop.expr.groupby.expr.rank.major,
+        K=2:20, model="kmeans", transformation="none", normFactors="none",
+        meanFilterCutoff=0, seed=params$set.seed)
+```
+
+```{r}
+summary(coseq.prop.expr.groupby.expr.rank)
+```
+
+
+##### Plots
+```{r fig.width=11, fig.height=6}
+plot(coseq.prop.expr.groupby.expr.rank, use_sample_names=TRUE)
+```
+
+
+```{r fig.width=14, fig.height=8}
+coseq::plot(coseq.prop.expr.groupby.expr.rank, graphs="boxplots", 
+            y_profiles=coseq.prop.expr.groupby.expr.rank@tcounts,
+            ylab="Expression proportion of major ohnolog", xlab="Organ Rank",
+            use_sample_names=TRUE)
+
+coseq::plot(coseq.prop.expr.groupby.expr.rank, graphs="boxplots", 
+            y_profiles=coseq.prop.expr.groupby.expr.rank@tcounts,
+            ylab="Expression proportion of major ohnolog", xlab="Organ Rank",
+            use_sample_names=TRUE, profiles_order=TRUE)
+```
+
+
+###### **Figure S6**
+```{r fig.width=20, fig.height=4}
+# y-axis: Expression proportion of major ohnlog (relative to total expression of the ohnolog pair)
+# x-axis: Organ rank (based on mean expression of major copy)
+coseq::plot(coseq.prop.expr.groupby.expr.rank, graphs="boxplots", 
+            y_profiles=prop.expr.groupby.expr.rank.major,
+            ylab="Expression proportion of major ohnolog", xlab="Organ rank",
+            use_sample_names=TRUE, profiles_order=c(3,4,1,5,2), n_row=1)
+
+
+## Figure S6
+# y-axis: Expression proportion of major ohnolog (relative to total expression of the ohnolog pair)
+# x-axis: Organ rank (based on proportion of expression of major copy)
+coseq::plot(coseq.prop.expr.groupby.expr.rank, graphs="boxplots", 
+            y_profiles=prop.expr.groupby.prop.rank.major,
+            ylab="Expression proportion of major ohnolog", xlab="Organ rank",
+            use_sample_names=TRUE, profiles_order=c(3,4,1,5,2), n_row=1)
+```
+
+
+## Defined clusters
+
+### Cluster inclusion criteria
+```{r}
+major.minor.switches <- rowSums(prop.expr.groupby.prop.rank.major < 0.500)
+major.favored <- rowSums(prop.expr.groupby.prop.rank.major > 0.750)
+
+diff.prop.expr <- prop.expr.groupby.prop.rank.major[,1]-prop.expr.groupby.prop.rank.major[,8]
+
+prop.expr.major.favored <- 
+  prop.expr.groupby.prop.rank.major[major.minor.switches==0 & major.favored>4,]
+
+prop.expr.major.minor.switch <- 
+  prop.expr.groupby.prop.rank.major[major.minor.switches>1 & major.favored>0,]
+
+prop.expr.sharing <-
+  prop.expr.groupby.prop.rank.major[
+    !(rownames(prop.expr.groupby.prop.rank.major) %in%
+                 c(rownames(prop.expr.major.favored), rownames(prop.expr.major.minor.switch))),]
+```
+
+
+```{r}
+prop.expr.pivot.long.cluster <- prop.expr.groupby.prop.rank.major.pivot.long
+
+prop.expr.pivot.long.cluster$ExprCluster <-
+  vapply(prop.expr.pivot.long.cluster$GeneID, FUN.VALUE=character(1), FUN=function(g) {
+    if (g %in% rownames(prop.expr.major.favored)) { "major-favored" }
+    else if (g %in% rownames(prop.expr.sharing)) { "expression sharing" }
+    else if (g %in% rownames(prop.expr.major.minor.switch)) { "major-minor switch" }
+    else if (!(g %in% names(major.minor.switches))) { "" }
+    else { "other" }
+  })
+
+prop.expr.pivot.long.cluster$ExprCluster <-
+  factor(prop.expr.pivot.long.cluster$ExprCluster, 
+         levels=c("major-favored","expression sharing","major-minor switch"))
+```
+
+
+### Sample ohnolog pairs
+
+#### Major-favored
+```{r}
+# igfbp1a / igfbp1b
+major <- "ENSDARG00000099351"
+minor <- "ENSDARG00000038666"
+
+example.major.favored <- rbind(mean.expr.major[major,],mean.expr.minor[minor,])
+example.major.favored <- example.major.favored[,names(sort(prop.expr.major[major,], decreasing=TRUE))]
+example.major.favored <- 
+  data.frame("GeneID"=c(major, minor), "Ohnolog"=c("Major","minor"), example.major.favored)
+
+example.major.favored.pivot.long <- example.major.favored %>%
+  tidyr::pivot_longer(cols=any_of(colnames(mean.expr.major)),
+                      names_to="Tissue", values_to="Expression")
+
+example.major.favored.pivot.long$Tissue <- 
+  factor(example.major.favored.pivot.long$Tissue, levels=names(sort(prop.expr.major[major,], decreasing=TRUE)))
+
+# Abbreviate tissue labels for plotting
+TissCode <- c("gills"="Gls", "brain"="Brn", "heart"="Hrt", "muscle"="Msl", "pectoral_fin"="PcFn", "intestine"="Intstn", "eye"="Ey", "liver"="Lvr")
+
+example.major.favored.pivot.long$TissCode <-
+  vapply(example.major.favored.pivot.long$Tissue, FUN.VALUE=character(1), FUN=function(t) {
+    TissCode[[t]]
+  })
+```
+
+
+##### **Figure 5A** - Bar chart
+```{r fig.width=6.5, fig.height=6}
+title <- "insulin-like growth factor binding protein <br> (*igfbp1a*, *igfbp1b*)"
+
+custom_theme <- 
+  theme(plot.title=element_markdown(size=20, hjust=0.5),
+        axis.title=element_text(size=18),
+        axis.text.x=element_text(size=16),
+        axis.text.y=element_text(size=18),
+        legend.title=element_text(size=16),
+        legend.text=element_text(size=16))
+
+
+# Unstacked
+ggplot(example.major.favored.pivot.long, 
+       aes(x=TissCode, y=Expression, fill=Ohnolog)) + 
+  geom_bar(position="dodge", stat="identity") +
+  labs(title=title,
+       x="Organ", y="Expression level") +
+  theme_bw() +
+  custom_theme
+
+
+## Figure 5A (left)
+# Stacked
+ggplot(example.major.favored.pivot.long, 
+       aes(x=TissCode, y=Expression, fill=Ohnolog)) + 
+  geom_bar(position=position_stack(reverse=TRUE), stat="identity") +
+  labs(title=title,
+       x="Organ", y="Expression level") +
+  theme_bw() +
+  custom_theme
+
+
+# Proportion
+ggplot(example.major.favored.pivot.long, 
+       aes(x=TissCode, y=Expression, fill=Ohnolog)) +
+  geom_bar(position=position_fill(reverse=TRUE), stat="identity") +
+  geom_hline(yintercept=0.50, linetype=3, size=0.5) +
+  labs(title=title,
+       x="Organ", y="Expression proportion") +
+  theme_bw() +
+  custom_theme
+```
+
+
+#### Expression sharing
+```{r}
+# krt5 / krt4
+major <- "ENSDARG00000058371"
+minor <- "ENSDARG00000017624"
+
+example.sharing <- rbind(mean.expr.major[major,],mean.expr.minor[minor,])
+example.sharing <- example.sharing[,names(sort(prop.expr.major[major,], decreasing=TRUE))]
+example.sharing <- 
+  data.frame("GeneID"=c(major, minor), "Ohnolog"=c("Major","minor"), example.sharing)
+
+example.sharing.pivot.long <- example.sharing %>%
+  tidyr::pivot_longer(cols=any_of(colnames(mean.expr.major)),
+                      names_to="Tissue", values_to="Expression")
+
+example.sharing.pivot.long$Tissue <- 
+  factor(example.sharing.pivot.long$Tissue, levels=names(sort(prop.expr.major[major,], decreasing=TRUE)))
+
+
+# Abbreviate tissue labels for plotting
+example.sharing.pivot.long$TissCode <-
+  vapply(example.sharing.pivot.long$Tissue, FUN.VALUE=character(1), FUN=function(t) {
+    TissCode[[t]]
+  })
+```
+
+
+##### **Figure 5A** - Bar chart
+```{r fig.width=6.5, fig.height=6}
+title <- "keratin <br> (*krt5*, *krt4*)"
+
+
+custom_theme <- 
+  theme(plot.title=element_markdown(size=20, hjust=0.5),
+        axis.title=element_text(size=18),
+        axis.text.x=element_text(size=16),
+        axis.text.y=element_text(size=18),
+        legend.title=element_text(size=16),
+        legend.text=element_text(size=16))
+
+
+# Unstacked
+ggplot(example.sharing.pivot.long, 
+       aes(x=TissCode, y=Expression, fill=Ohnolog)) + 
+  geom_bar(position="dodge", stat="identity") +
+  labs(title=title,
+       x="Organ", y="Expression level") +
+  theme_bw() +
+  custom_theme
+
+
+## Figure 5A (center)
+# Stacked
+ggplot(example.sharing.pivot.long, 
+       aes(x=TissCode, y=Expression, fill=Ohnolog)) + 
+  geom_bar(position=position_stack(reverse=TRUE), stat="identity") +
+  labs(title=title,
+       x="Organ", y="Expression level") +
+  theme_bw() +
+  custom_theme
+
+
+# Proportion
+ggplot(example.sharing.pivot.long, 
+       aes(x=TissCode, y=Expression, fill=Ohnolog)) +
+  geom_bar(position=position_fill(reverse=TRUE), stat="identity") +
+  geom_hline(yintercept=0.50, linetype=3, size=0.5) +
+  labs(title=title,
+       x="Organ", y="Expression proportion") +
+  theme_bw() +
+  custom_theme
+```
+
+
+#### Major - minor switch
+```{r}
+# slc29a1a / slc29a1b
+major <- "ENSDARG00000101289"
+minor <- "ENSDARG00000054447"
+
+example.switch <- rbind(mean.expr.major[major,],mean.expr.minor[minor,])
+example.switch <- example.switch[,names(sort(prop.expr.major[major,], decreasing=TRUE))]
+example.switch <- 
+  data.frame("GeneID"=c(major, minor), "Ohnolog"=c("Major","minor"), example.switch)
+
+example.switch.pivot.long <- example.switch %>%
+  tidyr::pivot_longer(cols=any_of(colnames(mean.expr.major)),
+                      names_to="Tissue", values_to="Expression")
+
+example.switch.pivot.long$Tissue <- 
+  factor(example.switch.pivot.long$Tissue, levels=names(sort(prop.expr.major[major,], decreasing=TRUE)))
+
+
+# Abbreviate tissue labels for plotting
+example.switch.pivot.long$TissCode <-
+  vapply(example.switch.pivot.long$Tissue, FUN.VALUE=character(1), FUN=function(t) {
+    TissCode[[t]]
+  })
+```
+
+
+##### **Figure 5A** - Bar chart
+```{r fig.width=6.5, fig.height=6}
+title <- "solute carrier family 29 <br> (*slc29a1a*, *slc29a1b*)"
+
+custom_theme <- 
+  theme(plot.title=element_markdown(size=20, hjust=0.5),
+        axis.title=element_text(size=18),
+        axis.text.x=element_text(size=16),
+        axis.text.y=element_text(size=18),
+        legend.title=element_text(size=16),
+        legend.text=element_text(size=16))
+
+# Unstacked
+ggplot(example.switch.pivot.long, 
+       aes(x=TissCode, y=Expression, fill=Ohnolog)) + 
+  geom_bar(position="dodge", stat="identity") +
+  labs(title=title,
+       x="Organ", y="Expression level") +
+  theme_bw() +
+  custom_theme
+
+
+## Figure 5A (right)
+# Stacked
+ggplot(example.switch.pivot.long, 
+       aes(x=TissCode, y=Expression, fill=Ohnolog)) + 
+  geom_bar(position=position_stack(reverse=TRUE), stat="identity") +
+  labs(title=title,
+       x="Organ", y="Expression level") +
+  theme_bw() +
+  custom_theme
+
+
+# Proportion
+ggplot(example.switch.pivot.long, 
+       aes(x=TissCode, y=Expression, fill=Ohnolog)) +
+  geom_bar(position=position_fill(reverse=TRUE), stat="identity") +
+  geom_hline(yintercept=0.50, linetype=3, size=0.5) +
+  labs(title=title,
+       x="Organ", y="Expression proportion") +
+  theme_bw() +
+  custom_theme
+```
+
+
+### **Figure 5B** - Boxplots - Expression proportion x organ rank
+```{r fig.width=15, fig.height=6}
+fill.colors <- 
+  c("expression sharing"="#7CAE00","major-favored"="#00B4F0",
+    "major-minor switch"="#C77CFF")
+
+
+custom_theme <- 
+  theme(plot.title=element_markdown(size=22, hjust=0.5),
+        strip.text=element_text(size=22),
+        axis.title=element_text(size=22),
+        axis.text.x=element_text(size=20),
+        axis.text.y=element_text(size=20),
+        panel.spacing=unit(2,"lines"),
+        legend.position="none")
+
+
+# Figure 5B  
+ggplot(prop.expr.pivot.long.cluster,
+       aes(x=OrganRank, y=PropExp, fill=ExprCluster)) +
+  stat_boxplot(geom='errorbar') +
+  geom_boxplot(notch=TRUE) +
+  scale_fill_manual(values=fill.colors) +
+  geom_hline(yintercept=0.50, linetype=3, size=1.0, color="red") +
+  geom_hline(yintercept=0.750, linetype=3, size=1.0, color="blue") +
+  scale_y_continuous(breaks=seq(0,1.0,0.25)) +
+  stat_summary(fun.data=annotate_median, geom="text", fun=median,
+               position=position_dodge(width=0.75), size=5.5) +
+  facet_wrap(vars(ExprCluster)) +
+  labs(x="Organ rank",
+       y="Major ohnolog proportion") +
+  theme_bw() +
+  custom_theme
+
+
+ggplot(prop.expr.pivot.long.cluster,
+       aes(x=OrganRank, y=PropExp)) +
+  stat_boxplot(geom='errorbar') +
+  geom_boxplot(notch=TRUE) +
+  geom_hline(yintercept=0.50, linetype=3, size=1.0, color="red") +
+  geom_hline(yintercept=0.750, linetype=3, size=1.0, color="blue") +
+  scale_y_continuous(breaks=seq(0,1.0,0.25)) +
+  stat_summary(fun.data=annotate_median, geom="text", fun=median,
+               position=position_dodge(width=0.75), size=5.5) +
+  facet_wrap(vars(ExprCluster)) +
+  labs(x="Organ rank",
+       y="Major ohnolog proportion") +
+  theme_bw() +
+  custom_theme
+```
+
+
+## Clustering comparisons
+```{r}
+# k-means clusters
+gar.zebrafish.triplets.expr.cluster <- gar.zebrafish.triplets.expr.complete
+
+gar.zebrafish.triplets.expr.cluster$ExprCluster <-
+  vapply(gar.zebrafish.triplets.expr.cluster$Major, FUN.VALUE=integer(1), FUN=function(g) {
+    if (g %in% names(clusters(coseq.prop.expr.groupby.expr.rank))) { clusters(coseq.prop.expr.groupby.expr.rank)[[g]] }
+    else { as.integer(0) }
+  })
+
+
+# Manual clusters
+gar.zebrafish.triplets.manual.cluster <- gar.zebrafish.triplets.expr.complete
+
+gar.zebrafish.triplets.manual.cluster$ExprCluster <-
+  vapply(gar.zebrafish.triplets.manual.cluster$Major, FUN.VALUE=character(1), FUN=function(g) {
+    if (g %in% rownames(prop.expr.major.favored)) { "major-favored" }
+    else if (g %in% rownames(prop.expr.sharing)) { "expression sharing" }
+    else if (g %in% rownames(prop.expr.major.minor.switch)) { "major-minor switch" }
+    else if (!(g %in% names(major.minor.switches))) { "" }
+    else { "other" }
+  })
+
+
+# Combined
+gar.zebrafish.triplets.manual.kmeans.cluster <- gar.zebrafish.triplets.manual.cluster %>%
+  dplyr::inner_join(
+    gar.zebrafish.triplets.expr.cluster, 
+    by=colnames(gar.zebrafish.triplets.manual.cluster[,-ncol(gar.zebrafish.triplets.manual.cluster)]),
+    suffix=c("_Manual","_KMeans"))
+```
+
+```{r}
+dplyr::count(gar.zebrafish.triplets.manual.cluster, ExprCluster)
+
+dplyr::count(gar.zebrafish.triplets.manual.kmeans.cluster, ExprCluster_KMeans, ExprCluster_Manual)
+```
+
+
+## Comparison with outgroup
+
+### Expression variability
+```{r}
+set.seed(params$set.seed)
+
+gar.expr.var.ohno.manual.cluster<- gar.expr.var.ohno.complete
+
+# Assigned cluster
+gar.expr.var.ohno.manual.cluster$ExprCluster <-
+  vapply(gar.expr.var.ohno.complete$GeneID, FUN.VALUE=character(1), FUN=function(g) {
+    if (length(gar.zebrafish.triplets.manual.cluster$ExprCluster[gar.zebrafish.triplets.manual.cluster$LOC==g])>1) {
+      sample(gar.zebrafish.triplets.manual.cluster$ExprCluster[gar.zebrafish.triplets.manual.cluster$LOC==g], 1)
+    } else {
+      gar.zebrafish.triplets.manual.cluster$ExprCluster[gar.zebrafish.triplets.manual.cluster$LOC==g]
+    }
+  })
+
+# Organ rank (in zebrafish) by mean expression of major ohnolog
+## Common conditions only
+gar.expr.var.ohno.manual.cluster$DRE_OrganRank <- 
+  apply(gar.expr.var.ohno.manual.cluster, MARGIN=1, FUN=function(r) {
+    ohno.major <- gar.zebrafish.triplets.manual.cluster$Major[
+      gar.zebrafish.triplets.manual.cluster$LOC==r[["GeneID"]] &
+        gar.zebrafish.triplets.manual.cluster$ExprCluster==r[["ExprCluster"]]]
+    
+    expr.rank.major.pivot.long$ExpRank[
+      expr.rank.major.pivot.long$GeneID==ohno.major &
+        expr.rank.major.pivot.long$Tissue==r[["Tissue"]]]
+  })
+
+
+gar.expr.var.ohno.manual.cluster$DRE_OrganRank <-
+  factor(gar.expr.var.ohno.manual.cluster$DRE_OrganRank, levels=seq(1:length(common.conditions)))
+
+gar.expr.var.ohno.manual.cluster <- gar.expr.var.ohno.manual.cluster %>%
+  dplyr::filter(!(ExprCluster %in% c("")))
+
+gar.expr.var.ohno.manual.cluster$ExprCluster <- factor(gar.expr.var.ohno.manual.cluster$ExprCluster)
+```
+
+### Group by GeneID
+```{r}
+# Add group_by(GeneID) so that genes expressed across more conditions are not over-represented
+gar.expr.var.ohno.clusters.grouped <- gar.expr.var.ohno.manual.cluster %>%
+  dplyr::filter(N_Conditions>1) %>%
+  dplyr::group_by(GeneID, Biotype, PrimaryTissue, 
+                  TissueBias3,
+                  TeleostStatus, ExprCluster) %>%
+  dplyr::summarise(
+    Median_Mean=median(Mean_Mean),
+    Median_ResidVar=median(Mean_Resid_Log2CV),
+    Median_MeanVarRank=median(Mean_Local_Rank_Log2CV),
+    .groups="keep"
+  ) %>%
+  dplyr::ungroup()
+
+
+gar.expr.var.ohno.clusters.grouped$ExprCluster <-
+  factor(gar.expr.var.ohno.clusters.grouped$ExprCluster, 
+         levels=c("major-favored","expression sharing","major-minor switch"))
+
+
+# Abbreviate cluster labels for plotting
+ClustCode <- 
+  c("major-favored"="major", "expression sharing"="sharing", "major-minor switch"="switch")
+
+gar.expr.var.ohno.clusters.grouped$ClustCode <-
+  vapply(gar.expr.var.ohno.clusters.grouped$ExprCluster, FUN.VALUE=character(1), FUN=function(c) {
+    ClustCode[[c]]
+  })
+```
+
+
+
+### **Figure 7** - Boxplots
+```{r fig.width=17, fig.height=6}
+comparisons <- list(c("sharing","major"),
+                    c("sharing", "switch"),
+                    c("major","switch"))
+
+fill.colors <- 
+  c("major-favored"="#00B4F0",
+    "expression sharing"="#7CAE00",
+    "major-minor switch"="#C77CFF")
+
+
+custom_theme <- 
+  theme(plot.title=element_markdown(size=22, hjust=0.5),
+        strip.text=element_text(size=22),
+        axis.title=element_text(size=22),
+        axis.text.x=element_text(size=20),
+        axis.text.y=element_text(size=20),
+        panel.spacing=unit(2,"lines"),
+        legend.title=element_text(size=16),
+        legend.text=element_text(size=14))
+
+
+## Figure 7A  
+# Expression level
+ggplot(gar.expr.var.ohno.clusters.grouped,
+       aes(x=ClustCode, 
+           y=Median_Mean, 
+           fill=ExprCluster)) +
+  stat_boxplot(geom='errorbar') +
+  geom_boxplot(notch=TRUE) +
+  scale_fill_manual(values=fill.colors) +
+  geom_hline(yintercept=median(gar.expr.var.ohno.clusters.grouped$Median_Mean), 
+             linetype=2, size=0.3) +
+  stat_compare_means(label="p", method="wilcox.test",
+                     comparisons=comparisons, size=6) +
+  stat_summary(fun.data=annotate_median, geom="text", fun=median,
+               position=position_dodge(width=0.75), size=6) +
+  stat_summary(fun.data=annotate_n_bottom, geom="text", fun=median,
+               position=position_dodge(width=0.75), vjust=-0.2, size=6) +
+  facet_wrap(vars(TissueBias3)) +
+  labs(x="Ohnolog cluster in zebrafish", 
+       y="Expression level in spotted gar",
+       fill="Ohnolog cluster") + 
+  theme_bw() +
+  custom_theme
+
+
+# Residual variation  
+ggplot(gar.expr.var.ohno.clusters.grouped,
+       aes(x=ClustCode, 
+           y=Median_ResidVar, 
+           fill=ExprCluster)) +
+  stat_boxplot(geom='errorbar') +
+  geom_boxplot(notch=TRUE) +
+  scale_fill_manual(values=fill.colors) +
+  geom_hline(yintercept=median(gar.expr.var.ohno.clusters.grouped$Median_ResidVar), 
+             linetype=2, size=0.3) +
+  stat_compare_means(label="p", method="wilcox.test",
+                     comparisons=comparisons, size=6) +
+  stat_summary(fun.data=annotate_median, geom="text", fun=median,
+               position=position_dodge(width=0.75), size=6) +
+  stat_summary(fun.data=annotate_n_bottom, geom="text", fun=median,
+               position=position_dodge(width=0.75), vjust=-0.2, size=6) +
+  facet_wrap(vars(TissueBias3)) +
+  labs(x="Ohnolog cluster in zebrafish", 
+       y="Residual variation in spotted gar",
+       fill="Ohnolog cluster") + 
+  theme_bw() +
+  custom_theme
+
+
+## Figure 7B
+# Variability rank
+ggplot(gar.expr.var.ohno.clusters.grouped,
+       aes(x=ClustCode, 
+           y=Median_MeanVarRank, 
+           fill=ExprCluster)) +
+  stat_boxplot(geom='errorbar') +
+  geom_boxplot(notch=TRUE) +
+  scale_fill_manual(values=fill.colors) +
+  geom_hline(yintercept=median(gar.expr.var.ohno.clusters.grouped$Median_MeanVarRank), 
+             linetype=2, size=0.3) +
+  stat_compare_means(label="p", method="wilcox.test",
+                     comparisons=comparisons, size=6) +
+  stat_summary(fun.data=annotate_median, geom="text", fun=median,
+               position=position_dodge(width=0.75), size=6) +
+  stat_summary(fun.data=annotate_n_bottom, geom="text", fun=median,
+               position=position_dodge(width=0.75), vjust=-0.2, size=6) +
+  facet_wrap(vars(TissueBias3)) +
+  labs(x="Ohnolog cluster in zebrafish", 
+       y="Variability rank in spotted gar",
+       fill="Ohnolog cluster") + 
+  theme_bw() +
+  custom_theme
+
+```
+
+
+#### Compute adjusted p-values
+```{r}
+pvals.expr.level <- compare_means(
+  Median_Mean ~ ExprCluster, data=gar.expr.var.ohno.clusters.grouped,
+  method="wilcox.test", paired=FALSE, p.adjust.method="bonferroni", group.by="TissueBias3"
+)
+pvals.expr.level
+
+pvals.resid.var <- compare_means(
+  Median_ResidVar ~ ExprCluster, data=gar.expr.var.ohno.clusters.grouped,
+  method="wilcox.test", paired=FALSE, p.adjust.method="bonferroni", group.by="TissueBias3"
+)
+pvals.resid.var
+
+pvals.var.rank <- compare_means(
+  Median_MeanVarRank ~ ExprCluster, data=gar.expr.var.ohno.clusters.grouped,
+  method="wilcox.test", paired=FALSE, p.adjust.method="bonferroni", group.by="TissueBias3"
+)
+pvals.var.rank
+```
+
+
+
+### Expression level profiles in gar
+
+#### Pre-processing
+```{r}
+# Scaled expression of gar orthologs to zebrafish ohnolog pairs
+gar.scaled.expr <- 
+  samples.common.out$scaled.expr[
+    rownames(samples.common.out$scaled.expr) %in%
+      gar.zebrafish.triplets.manual.cluster$LOC,common.conditions] %>%
+  as.data.frame()
+
+# Map gar genes to their orthologous major ohnolog in zebrafish
+gar.scaled.expr$Major <- 
+  vapply(rownames(gar.scaled.expr), FUN.VALUE=character(1), function(r) {
+    sample(gar.zebrafish.triplets.manual.cluster$Major[gar.zebrafish.triplets.manual.cluster$LOC==r],1)
+  })
+
+gar.scaled.expr.mapped.major <-
+  gar.scaled.expr[,common.conditions]
+rownames(gar.scaled.expr.mapped.major) <- gar.scaled.expr$Major
+
+# Map gar genes to their orthologous minor ohnolog in zebrafish
+gar.scaled.expr$Minor <-
+  vapply(rownames(gar.scaled.expr), FUN.VALUE=character(1), function(r) {
+    sample(gar.zebrafish.triplets.manual.cluster$Minor[
+      gar.zebrafish.triplets.manual.cluster$LOC==r &
+        gar.zebrafish.triplets.manual.cluster$Major==gar.scaled.expr[r,"Major"]],1)
+  })
+
+gar.scaled.expr.mapped.minor <-
+  gar.scaled.expr[,common.conditions]
+rownames(gar.scaled.expr.mapped.minor) <- gar.scaled.expr$Minor
+
+```
+
+
+#### Sort by expression level of major ohnolog
+```{r}
+# Sort entries in each row by expression level of major ohnolog
+gar.scaled.expr.groupby.expr.rank.major <- matrix(
+  nrow=nrow(gar.scaled.expr.mapped.major), ncol=ncol(gar.scaled.expr.mapped.major),
+  dimnames=list(rownames(gar.scaled.expr.mapped.major), seq(1:length(common.conditions)))
+)
+
+gar.scaled.expr.groupby.expr.rank.major <-
+  gar.scaled.expr.groupby.expr.rank.major[
+    rownames(gar.scaled.expr.groupby.expr.rank.major) %in%
+      rownames(expr.rank.major.pivot.wide),]
+
+for (g in rownames(gar.scaled.expr.groupby.expr.rank.major)) {
+  for (c in colnames(gar.scaled.expr.groupby.expr.rank.major)) {
+    gar.scaled.expr.groupby.expr.rank.major[[g,c]] <-
+      gar.scaled.expr.mapped.major[g,expr.rank.major.pivot.wide[[g,c]]]
+  }
+}
+
+colnames(gar.scaled.expr.groupby.expr.rank.major) <- 
+  formatC(seq(1:length(common.conditions)), width=2, format="d", flag="0")
+
+gar.scaled.expr.groupby.expr.major.pivot.long <- 
+  data.frame("Major"=rownames(gar.scaled.expr.groupby.expr.rank.major),
+             gar.scaled.expr.groupby.expr.rank.major, check.names=FALSE) %>% 
+  dplyr::inner_join(gar.scaled.expr[,c("Major","Minor")], by="Major") %>%
+  tidyr::pivot_longer(cols=any_of(colnames(gar.scaled.expr.groupby.expr.rank.major)),
+                      names_to="DRE_MajorExpRank", values_to="LOC_ScaledExp")
+```
+
+
+```{r}
+gar.scaled.expr.groupby.expr.major.pivot.long$LOC_TissueBias <-
+  apply(gar.scaled.expr.groupby.expr.major.pivot.long, MARGIN=1, function(r) {
+    gar.zebrafish.triplets.manual.cluster$LOC_TissueBias[
+      gar.zebrafish.triplets.manual.cluster$Major==r[["Major"]] &
+        gar.zebrafish.triplets.manual.cluster$Minor==r[["Minor"]]
+    ]
+  })
+
+gar.scaled.expr.groupby.expr.major.pivot.long$LOC_TissueBias <-
+  factor(gar.scaled.expr.groupby.expr.major.pivot.long$LOC_TissueBias,
+         levels=c("broad","biased"))
+
+gar.scaled.expr.groupby.expr.major.pivot.long$ExprCluster <-
+  vapply(gar.scaled.expr.groupby.expr.major.pivot.long$Major, FUN.VALUE=character(1), FUN=function(g) {
+    if (g %in% rownames(prop.expr.major.favored)) { "major-favored" }
+    else if (g %in% rownames(prop.expr.sharing)) { "expression sharing" }
+    else if (g %in% rownames(prop.expr.major.minor.switch)) { "major-minor switch" }
+    else if (!(g %in% names(major.minor.switches))) { "" }
+    else { "other" }
+  })
+
+gar.scaled.expr.groupby.expr.major.pivot.long <- gar.scaled.expr.groupby.expr.major.pivot.long %>%
+  dplyr::filter(ExprCluster %in% c("major-favored", "expression sharing", "major-minor switch"))
+
+gar.scaled.expr.groupby.expr.major.pivot.long$ExprCluster <-
+  factor(gar.scaled.expr.groupby.expr.major.pivot.long$ExprCluster, 
+         levels=c("major-favored", "expression sharing", "major-minor switch"))
+```
+
+
+#### Sort by expression level of minor ohnolog
+
+##### Organ expression rank
+```{r}
+expr.rank.minor <-
+  t(apply(-mean.expr.minor, MARGIN=1, rank, ties.method="random")) %>% # Simplifies handling of ties
+  as.data.frame() %>%
+  tibble::rownames_to_column(var="GeneID") %>%
+  dplyr::filter(GeneID %in% rownames(gar.scaled.expr.mapped.minor))
+
+expr.rank.minor.pivot.long <- as.data.frame(expr.rank.minor) %>%
+  tidyr::pivot_longer(cols=any_of(colnames(mean.expr.minor)),
+                      names_to="Tissue", values_to="ExpRank")
+
+expr.rank.minor.pivot.wide <- expr.rank.minor.pivot.long %>%
+  tidyr::pivot_wider(id_cols=GeneID, names_from=ExpRank, values_from=Tissue)
+
+expr.rank.minor.pivot.wide <- 
+  expr.rank.minor.pivot.wide[,c("GeneID",as.character(seq(1:length(common.conditions))))] %>%
+  tibble::column_to_rownames("GeneID")
+```
+
+
+```{r}
+# Sort entries in each row by expression level of minor ohnolog
+gar.scaled.expr.groupby.expr.rank.minor <- matrix(
+  nrow=nrow(gar.scaled.expr.mapped.minor), ncol=ncol(gar.scaled.expr.mapped.minor),
+  dimnames=list(rownames(gar.scaled.expr.mapped.minor), seq(1:length(common.conditions)))
+)
+
+gar.scaled.expr.groupby.expr.rank.minor <-
+  gar.scaled.expr.groupby.expr.rank.minor[
+    rownames(gar.scaled.expr.groupby.expr.rank.minor) %in%
+      rownames(expr.rank.minor.pivot.wide),]
+
+for (g in rownames(gar.scaled.expr.groupby.expr.rank.minor)) {
+  for (c in colnames(gar.scaled.expr.groupby.expr.rank.minor)) {
+    gar.scaled.expr.groupby.expr.rank.minor[[g,c]] <-
+      gar.scaled.expr.mapped.minor[g,expr.rank.minor.pivot.wide[[g,c]]]
+  }
+}
+
+colnames(gar.scaled.expr.groupby.expr.rank.minor) <- 
+  formatC(seq(1:length(common.conditions)), width=2, format="d", flag="0")
+
+gar.scaled.expr.groupby.expr.minor.pivot.long <- 
+  data.frame("Minor"=rownames(gar.scaled.expr.groupby.expr.rank.minor),
+             gar.scaled.expr.groupby.expr.rank.minor, check.names=FALSE) %>%
+  dplyr::inner_join(gar.scaled.expr[,c("Major","Minor")], by="Minor") %>%
+  tidyr::pivot_longer(cols=any_of(colnames(gar.scaled.expr.groupby.expr.rank.minor)),
+                      names_to="DRE_MinorExpRank", values_to="LOC_ScaledExp")
+```
+
+
+```{r}
+gar.scaled.expr.groupby.expr.minor.pivot.long$LOC_TissueBias <-
+  apply(gar.scaled.expr.groupby.expr.minor.pivot.long, MARGIN=1, function(r) {
+    gar.zebrafish.triplets.manual.cluster$LOC_TissueBias[
+      gar.zebrafish.triplets.manual.cluster$Major==r[["Major"]] &
+        gar.zebrafish.triplets.manual.cluster$Minor==r[["Minor"]]
+    ]
+  })
+
+gar.scaled.expr.groupby.expr.minor.pivot.long$LOC_TissueBias <-
+  factor(gar.scaled.expr.groupby.expr.minor.pivot.long$LOC_TissueBias,
+         levels=c("broad","biased"))
+
+gar.scaled.expr.groupby.expr.minor.pivot.long$ExprCluster <-
+  vapply(gar.scaled.expr.groupby.expr.minor.pivot.long$Major, FUN.VALUE=character(1), FUN=function(g) {
+    if (g %in% rownames(prop.expr.major.favored)) { "major-favored" }
+    else if (g %in% rownames(prop.expr.sharing)) { "expression sharing" }
+    else if (g %in% rownames(prop.expr.major.minor.switch)) { "major-minor switch" }
+    else if (!(g %in% names(major.minor.switches))) { "" }
+    else { "other" }
+  })
+
+
+gar.scaled.expr.groupby.expr.minor.pivot.long <- gar.scaled.expr.groupby.expr.minor.pivot.long %>%
+  dplyr::filter(ExprCluster %in% c("major-favored", "expression sharing", "major-minor switch"))
+
+gar.scaled.expr.groupby.expr.minor.pivot.long$ExprCluster <-
+  factor(gar.scaled.expr.groupby.expr.minor.pivot.long$ExprCluster, 
+         levels=c("major-favored", "expression sharing", "major-minor switch"))
+```
+
+
+#### Sort by expression proportion of major ohnolog
+```{r}
+# Sort entries in each row by expression proportion of major ohnolog
+gar.scaled.expr.groupby.prop.rank.major <- matrix(
+  nrow=nrow(gar.scaled.expr.mapped.major), ncol=ncol(gar.scaled.expr.mapped.major),
+  dimnames=list(rownames(gar.scaled.expr.mapped.major), seq(1:length(common.conditions)))
+)
+
+gar.scaled.expr.groupby.prop.rank.major <-
+  gar.scaled.expr.groupby.prop.rank.major[
+    rownames(gar.scaled.expr.groupby.prop.rank.major) %in%
+      rownames(prop.expr.rank.major.pivot.wide),]
+
+for (g in rownames(gar.scaled.expr.groupby.prop.rank.major)) {
+  for (c in colnames(gar.scaled.expr.groupby.prop.rank.major)) {
+    gar.scaled.expr.groupby.prop.rank.major[[g,c]] <-
+      gar.scaled.expr.mapped.major[g,prop.expr.rank.major.pivot.wide[[g,c]]]
+  }
+}
+
+colnames(gar.scaled.expr.groupby.prop.rank.major) <- 
+  formatC(seq(1:length(common.conditions)), width=2, format="d", flag="0")
+
+
+gar.scaled.expr.groupby.prop.pivot.long <- 
+  data.frame("Major"=rownames(gar.scaled.expr.groupby.prop.rank.major),
+             gar.scaled.expr.groupby.prop.rank.major, check.names=FALSE) %>%
+  dplyr::inner_join(gar.scaled.expr[,c("Major","Minor")], by="Major") %>%
+  tidyr::pivot_longer(cols=any_of(colnames(gar.scaled.expr.groupby.prop.rank.major)),
+                      names_to="DRE_PropRank", values_to="LOC_ScaledExp")
+```
+
+
+```{r}
+gar.scaled.expr.groupby.prop.pivot.long$LOC_TissueBias <-
+  apply(gar.scaled.expr.groupby.prop.pivot.long, MARGIN=1, function(r) {
+    gar.zebrafish.triplets.manual.cluster$LOC_TissueBias[
+      gar.zebrafish.triplets.manual.cluster$Major==r[["Major"]] &
+        gar.zebrafish.triplets.manual.cluster$Minor==r[["Minor"]]
+    ]
+  })
+
+gar.scaled.expr.groupby.prop.pivot.long$LOC_TissueBias <-
+  factor(gar.scaled.expr.groupby.prop.pivot.long$LOC_TissueBias,
+         levels=c("broad","biased"))
+
+gar.scaled.expr.groupby.prop.pivot.long$ExprCluster <-
+  vapply(gar.scaled.expr.groupby.prop.pivot.long$Major, FUN.VALUE=character(1), FUN=function(g) {
+    if (g %in% rownames(prop.expr.major.favored)) { "major-favored" }
+    else if (g %in% rownames(prop.expr.sharing)) { "expression sharing" }
+    else if (g %in% rownames(prop.expr.major.minor.switch)) { "major-minor switch" }
+    else if (!(g %in% names(major.minor.switches))) { "" }
+    else { "other" }
+  })
+
+gar.scaled.expr.groupby.prop.pivot.long <- gar.scaled.expr.groupby.prop.pivot.long %>%
+  dplyr::filter(ExprCluster %in% c("major-favored", "expression sharing", "major-minor switch"))
+
+gar.scaled.expr.groupby.prop.pivot.long$ExprCluster <-
+  factor(gar.scaled.expr.groupby.prop.pivot.long$ExprCluster, 
+         levels=c("major-favored", "expression sharing", "major-minor switch"))
+```
+
+
+#### **Figures S12-S13** - Boxplot
+```{r fig.width=15, fig.height=12}
+fill.colors <- 
+  c("expression sharing"="#7CAE00","major-favored"="#00B4F0",
+    "major-minor switch"="#C77CFF")
+
+
+custom_theme <- 
+  theme(plot.title=element_markdown(size=22, hjust=0.5),
+        strip.text=element_text(size=22),
+        axis.title=element_text(size=22),
+        axis.text.x=element_text(size=20),
+        axis.text.y=element_text(size=20),
+        panel.spacing=unit(1,"lines"),
+        legend.position="none")
+
+
+## Figure S12
+ggplot(gar.scaled.expr.groupby.expr.major.pivot.long,
+       aes(x=DRE_MajorExpRank, y=LOC_ScaledExp, fill=ExprCluster)) +
+  stat_boxplot(geom='errorbar') +
+  geom_boxplot(notch=TRUE) +
+  scale_fill_manual(values=fill.colors) +
+  scale_y_continuous(breaks=seq(0,1.0,0.25)) +
+  stat_summary(fun.data=annotate_median, geom="text", fun=median,
+               position=position_dodge(width=0.75), size=6) +
+  facet_wrap(vars(LOC_TissueBias, ExprCluster)) +
+  labs(x="Expression level rank of major ohnolog in zebrafish",
+       y="Scaled expression in gar") +
+  theme_bw() +
+  custom_theme
+
+
+## Figure S13
+ggplot(gar.scaled.expr.groupby.expr.minor.pivot.long,
+       aes(x=DRE_MinorExpRank, y=LOC_ScaledExp, fill=ExprCluster)) +
+  stat_boxplot(geom='errorbar') +
+  geom_boxplot(notch=TRUE) +
+  scale_fill_manual(values=fill.colors) +
+  scale_y_continuous(breaks=seq(0,1.0,0.25)) +
+  stat_summary(fun.data=annotate_median, geom="text", fun=median,
+               position=position_dodge(width=0.75), size=6) +
+  facet_wrap(vars(LOC_TissueBias, ExprCluster)) +
+  labs(x="Expression level rank of minor ohnolog in zebrafish",
+       y="Scaled expression in gar") +
+  theme_bw() +
+  custom_theme
+
+
+ggplot(gar.scaled.expr.groupby.prop.pivot.long,
+       aes(x=DRE_PropRank, y=LOC_ScaledExp, fill=ExprCluster)) +
+  stat_boxplot(geom='errorbar') +
+  geom_boxplot(notch=TRUE) +
+  scale_fill_manual(values=fill.colors) +
+  scale_y_continuous(breaks=seq(0,1.0,0.25)) +
+  stat_summary(fun.data=annotate_median, geom="text", fun=median,
+               position=position_dodge(width=0.75), size=6) +
+  facet_wrap(vars(LOC_TissueBias, ExprCluster)) +
+  labs(x="Expression proportion rank of major ohnolog in zebrafish",
+       y="Scaled expression in gar") +
+  theme_bw() +
+  custom_theme
+```
+
+
+# Save
+```{r save-objects}
+#basedir <- file.path("no_combat","full_qc")
+output.path <- file.path(params$output.rds.path, basedir)
+
+if (!dir.exists(output.path)) { dir.create(output.path, recursive=TRUE, showWarnings=FALSE) }
+
+
+saveRDS(gar.zebrafish.triplets.manual.cluster,
+        file.path(output.path, 
+                  paste("gar.zebrafish.triplets.manual.cluster", 
+                        paste0("tau", params$tau.cutoff, ".rds"), sep="_")))
+
+
+
+## Figure S7
+saveRDS(coseq.prop.expr.groupby.expr.rank,
+        file.path(output.path, 
+                  paste("coseq.prop.expr.groupby.expr.rank", 
+                        paste0("tau", params$tau.cutoff, ".rds"), sep="_")))
+
+saveRDS(prop.expr.groupby.prop.rank.major,
+        file.path(output.path, 
+                  paste("prop.expr.groupby.prop.rank.major", 
+                        paste0("tau", params$tau.cutoff, ".rds"), sep="_")))
+
+
+
+## Figure 5A
+saveRDS(example.major.favored.pivot.long,
+        file.path(output.path, 
+                  paste("example.major.favored.pivot.long", 
+                        paste0("tau", params$tau.cutoff, ".rds"), sep="_")))
+
+saveRDS(example.sharing.pivot.long,
+        file.path(output.path, 
+                  paste("example.sharing.pivot.long", 
+                        paste0("tau", params$tau.cutoff, ".rds"), sep="_")))
+
+
+saveRDS(example.switch.pivot.long,
+        file.path(output.path, 
+                  paste("example.switch.pivot.long", 
+                        paste0("tau", params$tau.cutoff, ".rds"), sep="_")))
+
+
+
+## Figure 5B
+saveRDS(prop.expr.pivot.long.cluster,
+        file.path(output.path, 
+                  paste("prop.expr.pivot.long.cluster", 
+                        paste0("tau", params$tau.cutoff, ".rds"), sep="_")))
+
+
+
+## Figure 7
+saveRDS(gar.expr.var.ohno.clusters.grouped,
+        file.path(output.path, 
+                  paste("gar.expr.var.ohno.clusters.grouped", 
+                        paste0("tau", params$tau.cutoff, ".rds"), sep="_")))
+
+
+## Figure S12
+saveRDS(gar.scaled.expr.groupby.expr.major.pivot.long,
+        file.path(output.path, 
+                  paste("gar.scaled.expr.groupby.expr.major.pivot.long", 
+                        paste0("tau", params$tau.cutoff, ".rds"), sep="_")))
+
+
+## Figure S13
+saveRDS(gar.scaled.expr.groupby.expr.minor.pivot.long,
+        file.path(output.path, 
+                  paste("gar.scaled.expr.groupby.expr.minor.pivot.long", 
+                        paste0("tau", params$tau.cutoff, ".rds"), sep="_")))
+
+```
+
+
