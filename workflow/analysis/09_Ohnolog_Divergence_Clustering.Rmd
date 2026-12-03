@@ -427,16 +427,20 @@ example.major.favored.pivot.long <- example.major.favored %>%
   tidyr::pivot_longer(cols=any_of(colnames(mean.expr.major)),
                       names_to="Tissue", values_to="Expression")
 
-example.major.favored.pivot.long$Tissue <- 
-  factor(example.major.favored.pivot.long$Tissue, levels=names(sort(prop.expr.major[major,], decreasing=TRUE)))
+#example.major.favored.pivot.long$Tissue <- 
+#  factor(example.major.favored.pivot.long$Tissue, levels=names(sort(prop.expr.major[major,], decreasing=TRUE)))
 
 # Abbreviate tissue labels for plotting
-TissCode <- c("gills"="Gls", "brain"="Brn", "heart"="Hrt", "muscle"="Msl", "pectoral_fin"="PcFn", "intestine"="Intstn", "eye"="Ey", "liver"="Lvr")
+TissCode <- c("gills"="Gls", "brain"="Brn", "heart"="Hrt", "muscle"="Msl", "pectoral_fin"="PcFn", "intestine"="Int", "eye"="Eye", "liver"="Lvr")
 
 example.major.favored.pivot.long$TissCode <-
   vapply(example.major.favored.pivot.long$Tissue, FUN.VALUE=character(1), FUN=function(t) {
     TissCode[[t]]
   })
+
+example.major.favored.pivot.long$TissCode <- 
+  factor(example.major.favored.pivot.long$TissCode, 
+         levels=TissCode[names(sort(prop.expr.major[major,], decreasing=TRUE))])
 ```
 
 
@@ -501,8 +505,8 @@ example.sharing.pivot.long <- example.sharing %>%
   tidyr::pivot_longer(cols=any_of(colnames(mean.expr.major)),
                       names_to="Tissue", values_to="Expression")
 
-example.sharing.pivot.long$Tissue <- 
-  factor(example.sharing.pivot.long$Tissue, levels=names(sort(prop.expr.major[major,], decreasing=TRUE)))
+#example.sharing.pivot.long$Tissue <- 
+#  factor(example.sharing.pivot.long$Tissue, levels=names(sort(prop.expr.major[major,], decreasing=TRUE)))
 
 
 # Abbreviate tissue labels for plotting
@@ -510,6 +514,10 @@ example.sharing.pivot.long$TissCode <-
   vapply(example.sharing.pivot.long$Tissue, FUN.VALUE=character(1), FUN=function(t) {
     TissCode[[t]]
   })
+
+example.sharing.pivot.long$TissCode <- 
+  factor(example.sharing.pivot.long$TissCode, 
+         levels=TissCode[names(sort(prop.expr.major[major,], decreasing=TRUE))])
 ```
 
 
@@ -575,8 +583,8 @@ example.switch.pivot.long <- example.switch %>%
   tidyr::pivot_longer(cols=any_of(colnames(mean.expr.major)),
                       names_to="Tissue", values_to="Expression")
 
-example.switch.pivot.long$Tissue <- 
-  factor(example.switch.pivot.long$Tissue, levels=names(sort(prop.expr.major[major,], decreasing=TRUE)))
+#example.switch.pivot.long$Tissue <- 
+#  factor(example.switch.pivot.long$Tissue, levels=names(sort(prop.expr.major[major,], decreasing=TRUE)))
 
 
 # Abbreviate tissue labels for plotting
@@ -584,6 +592,10 @@ example.switch.pivot.long$TissCode <-
   vapply(example.switch.pivot.long$Tissue, FUN.VALUE=character(1), FUN=function(t) {
     TissCode[[t]]
   })
+
+example.switch.pivot.long$TissCode <- 
+  factor(example.switch.pivot.long$TissCode, 
+         levels=TissCode[names(sort(prop.expr.major[major,], decreasing=TRUE))])
 ```
 
 
