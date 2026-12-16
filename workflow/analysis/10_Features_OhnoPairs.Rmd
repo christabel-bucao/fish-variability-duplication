@@ -1,0 +1,1879 @@
+---
+title: "Variability of ohnolog pairs (*`r params$in.species.name`*)"
+author: "Bucao, Christabel Floi"
+output: html_document
+date: "`r Sys.Date()`"
+params:
+  ensembl.metadata.path: "../../data/ensembl"
+  selectome.path: "../../data/selectome"
+  input.var.summary.rds.path: "../../results/03_Variability_Plots"
+  input.tau.rds.path: "../../results/04_Expression_Specificity"
+  input.clusters.rds.path: "../../results/09_Ohnolog_Divergence_Clustering"
+  output.rds.path: "../../results/10_Features_OhnoPairs"
+  in.species: "DRE"
+  in.species.name: "Danio rerio"
+  out.species: "LOC"
+  pvalue.cutoff: 0.05
+  tau.cutoff: 0.30
+  qc1.only: FALSE
+  combat: FALSE
+---
+
+# Setup {.tabset}
+
+## Parameters
+```{r print-params}
+print(params)
+```
+
+## Libraries
+```{r import-libraries}
+library(dplyr)
+library(ggplot2)
+library(ggpubr)
+library(ggtext)
+library(GOstats)
+library(GO.db)
+library(org.Dr.eg.db)
+```
+
+## Functions
+```{r source-functions}
+source("../functions/annotate_boxplots.R")
+source("../functions/go_enrichment.R")
+```
+
+## Session Info
+```{r print-session-info}
+sessionInfo()
+```
+
+## Data
+
+### One-to-one orthologs from Ensembl 105
+```{r import-one2one-orthologs}
+one2one.ortho <-
+    read.delim(gzfile(file.path(params$ensembl.metadata.path, "LOC_DRE_ELU_ortho_Ensembl_105.txt.gz")), 
+             header=TRUE, row.names=NULL, sep="\t") %>%
+  dplyr::filter(Zebrafish.homology.type=="ortholog_one2one") %>%
+  dplyr::filter(Northern.pike.homology.type=="ortholog_one2one") %>%
+  .[,c("Gene.stable.ID","Zebrafish.gene.stable.ID","Northern.pike.gene.stable.ID")]
+
+colnames(one2one.ortho) <- c("LOC","DRE","ELU")
+```
+
+
+### In-group expression variability
+```{r import-expression-variability}
+# Load processed expression variability jackknife results from 03_Variability_Plots.Rmd
+# Set output directory
+if (!params$combat) {
+  if (!params$qc1.only) {
+    basedir <- file.path("no_combat","full_qc")
+    input.var.summary.path <- file.path(params$input.var.summary.rds.path, basedir)
+    
+  } else {
+    basedir <- file.path("no_combat", "qc1_only")
+    input.var.summary.path <- file.path(params$input.var.summary.rds.path, basedir)
+    
+  }
+} else {
+  if (!params$qc1.only) {
+    basedir <- file.path("combat", "full_qc")
+    input.var.summary.path <- file.path(params$input.var.summary.rds.path, basedir)
+    
+  } else {
+    basedir <- file.path("combat", "qc1_only")
+    input.var.summary.path <- file.path(params$input.var.summary.rds.path, basedir)     
+    
+  }
+}
+
+
+jack.resid.cv.summary <-
+  readRDS(file.path(input.var.summary.path, 
+                    paste(params$in.species, "jack.resid.cv.summary.rds", sep="_")))
+
+jack.resid.cv.bind <-
+  readRDS(file.path(input.var.summary.path, 
+                    paste(params$in.species, "jack.resid.cv.bind.rds", sep="_")))  
+```
+
+
+### Ohnolog pair expression clusters
+```{r}
+input.clusters.path <- file.path(params$input.clusters.rds.path, basedir)
+
+# Add tau
+gar.zebrafish.triplets.cluster <-
+  readRDS(file.path(input.clusters.path, 
+                    paste("gar.zebrafish.triplets.manual.cluster",
+                          paste0("tau", params$tau.cutoff, ".rds"), sep="_")))
+```
+
+
+### Expression specificity
+```{r import-expression-specificity}
+input.tau.path <- file.path(params$input.tau.rds.path, basedir)
+
+# Load expression specificity computations from 04_Expression_Specificity.Rmd
+## Ingroup
+expr.rank.common.ingroup <-
+  readRDS(file.path(input.tau.path,
+                    paste(params$in.species, "filtered.samples.common.rds", sep="_")))
+expr.rank.top.tau.ingroup <- expr.rank.common.ingroup$expr.rank.first
+expr.rank.pivot.ingroup <- expr.rank.common.ingroup$expr.rank.pivot
+
+
+## Outgroup
+expr.rank.common.outgroup <-
+  readRDS(file.path(input.tau.path,
+                    paste(params$out.species, "filtered.samples.common.rds", sep="_")))
+expr.rank.top.tau.outgroup <- expr.rank.common.outgroup$expr.rank.first
+expr.rank.pivot.outgroup <- expr.rank.common.outgroup$expr.rank.pivot  
+
+```
+
+
+### In-group dN/dS from Selectome
+```{r}
+selectome <- 
+  read.delim(file.path(
+    params$selectome.path, 
+    paste(params$in.species, "protein_coding_Ensembl_105.res.txt", sep="_")),
+    sep="\t")
+colnames(selectome) <- c("GeneID", "TaxID", "Taxon", "qvalue", "LRT", "omega0", "omega2")
+```
+
+
+# Main {.tabset}
+
+## In-group expression variability by ohnolog category
+
+### Outgroup (gar) organ bias
+```{r}
+outgroup.organ.bias <- expr.rank.top.tau.outgroup
+
+outgroup.organ.bias$TissueBias <-
+  apply(outgroup.organ.bias, MARGIN=1, function(r) {
+    if (r[["tau"]] <= params$tau.cutoff) { "broad" }
+    else { "biased" }
+  })
+```
+
+
+### Filter in-group (zebrafish) variability by duplication status and expression profile
+
+#### Singletons
+```{r}
+# Singletons
+jack.bind.one2one <- jack.resid.cv.bind %>%
+  dplyr::filter(Biotype=="protein_coding") %>%
+  dplyr::filter(GeneID %in% one2one.ortho[[params$in.species]]) %>%
+  dplyr::group_by(GeneID) %>%
+  dplyr::mutate(N_Conditions=n()) %>%
+  dplyr::ungroup()
+
+jack.bind.one2one$Copy <- rep("singleton", nrow(jack.bind.one2one))
+jack.bind.one2one$ExprCluster <- rep("singleton", nrow(jack.bind.one2one))
+
+jack.bind.one2one$Ortholog <-
+  vapply(jack.bind.one2one$GeneID, FUN.VALUE=character(1), FUN=function(g) {
+    one2one.ortho$LOC[one2one.ortho[[params$in.species]]==g]
+  })
+
+jack.bind.one2one <- jack.bind.one2one %>%
+  dplyr::filter(Ortholog %in% outgroup.organ.bias$GeneID)
+
+jack.bind.one2one$OrthologBias <-
+  vapply(jack.bind.one2one$Ortholog, FUN.VALUE=character(1), FUN=function(g) {
+    unique(outgroup.organ.bias$TissueBias[outgroup.organ.bias$GeneID==g])
+  })
+```
+
+
+##### Summary
+```{r}
+# Expression level
+summary(jack.bind.one2one$Mean_Mean)
+
+# Residual variation
+summary(jack.bind.one2one$Mean_Resid_Log2CV)
+
+# Variability rank
+summary(jack.bind.one2one$Mean_Local_Rank_Log2CV)
+```
+
+
+#### Ohnologs - Major and minor
+```{r}
+# Ohnologs
+jack.bind.ohno <- jack.resid.cv.bind %>%
+  dplyr::filter(Biotype=="protein_coding") %>%
+  dplyr::filter(GeneID %in% c(gar.zebrafish.triplets.cluster[[paste0(params$in.species,1)]],
+                              gar.zebrafish.triplets.cluster[[paste0(params$in.species,2)]])) %>%
+  dplyr::group_by(GeneID) %>%
+  dplyr::mutate(N_Conditions=n()) %>%
+  dplyr::ungroup()
+
+## Major ohnolog
+jack.bind.ohno.major <- jack.bind.ohno %>%
+  dplyr::filter(GeneID %in% gar.zebrafish.triplets.cluster$Major)
+
+jack.bind.ohno.major$Ortholog <-
+  vapply(jack.bind.ohno.major$GeneID, FUN.VALUE=character(1), FUN=function(g) {
+    unique(gar.zebrafish.triplets.cluster$LOC[gar.zebrafish.triplets.cluster$Major==g])
+  })
+
+jack.bind.ohno.major$OrthologBias <-
+  vapply(jack.bind.ohno.major$Ortholog, FUN.VALUE=character(1), FUN=function(g) {
+    unique(gar.zebrafish.triplets.cluster$LOC_TissueBias[
+      gar.zebrafish.triplets.cluster$LOC==g])
+  })
+
+
+## Minor ohnolog
+jack.bind.ohno.minor <- jack.bind.ohno %>%
+  dplyr::filter(GeneID %in% gar.zebrafish.triplets.cluster$Minor)
+
+jack.bind.ohno.minor$Ortholog <-
+  vapply(jack.bind.ohno.minor$GeneID, FUN.VALUE=character(1), FUN=function(g) {
+    unique(gar.zebrafish.triplets.cluster$LOC[gar.zebrafish.triplets.cluster$Minor==g])
+  })
+
+jack.bind.ohno.minor$OrthologBias <-
+  vapply(jack.bind.ohno.minor$Ortholog, FUN.VALUE=character(1), FUN=function(g) {
+    unique(gar.zebrafish.triplets.cluster$LOC_TissueBias[
+      gar.zebrafish.triplets.cluster$LOC==g])
+  })
+```
+
+
+#### Major-favored
+```{r}
+## Major-favored
+jack.bind.ohno.dominant.major <- jack.bind.ohno.major %>%
+  dplyr::filter(GeneID %in% gar.zebrafish.triplets.cluster$Major[
+    gar.zebrafish.triplets.cluster$ExprCluster=="major-favored"])
+
+jack.bind.ohno.dominant.minor <- jack.bind.ohno.minor %>%
+  dplyr::filter(GeneID %in% gar.zebrafish.triplets.cluster$Minor[
+    gar.zebrafish.triplets.cluster$ExprCluster=="major-favored"])
+
+jack.bind.ohno.dominant.major$Copy <- rep("Major", nrow(jack.bind.ohno.dominant.major))
+jack.bind.ohno.dominant.minor$Copy <- rep("minor", nrow(jack.bind.ohno.dominant.minor))
+
+jack.bind.ohno.dominant.major$ExprCluster <- 
+  rep("major-favored", nrow(jack.bind.ohno.dominant.major))
+jack.bind.ohno.dominant.minor$ExprCluster <-
+  rep("major-favored", nrow(jack.bind.ohno.dominant.minor))
+
+jack.bind.ohno.dominant <- 
+  dplyr::bind_rows(jack.bind.ohno.dominant.major, jack.bind.ohno.dominant.minor)
+```
+
+
+##### Summary
+```{r}
+# Expression level
+summary(jack.bind.ohno.dominant.major$Mean_Mean)
+summary(jack.bind.ohno.dominant.minor$Mean_Mean)
+
+# Residual variation
+summary(jack.bind.ohno.dominant.major$Mean_Resid_Log2CV)
+summary(jack.bind.ohno.dominant.minor$Mean_Resid_Log2CV)
+
+# Variability
+summary(jack.bind.ohno.dominant.major$Mean_Local_Rank_Log2CV)
+summary(jack.bind.ohno.dominant.minor$Mean_Local_Rank_Log2CV)
+```
+
+
+##### Boxplot
+```{r fig.width=12, fig.height=9}
+ggplot(jack.bind.ohno.dominant,
+       aes(x=Copy, 
+           y=Mean_Local_Rank_Log2CV, 
+           fill=Copy)) +
+  stat_boxplot(geom='errorbar') +
+  geom_boxplot(notch=TRUE) +
+  geom_hline(yintercept=mean(jack.bind.ohno.dominant$Mean_Local_Rank_Log2CV), 
+             linetype=2, size=0.3) +
+  stat_compare_means(label="p.signif", method="wilcox.test", 
+                     label.y=1.02) +
+  ylim(c(-0.05,1.05)) +
+  stat_summary(fun.data=annotate_median, geom="text", fun=median,
+               position=position_dodge(width=0.75), size=3.5) +
+  stat_summary(fun.data=annotate_n_bottom, geom="text", fun=median,
+               position=position_dodge(width=0.75), vjust=-0.2, size=3.5) +
+  facet_wrap(vars(Tissue,Sex)) +
+  labs(title="Major-favored",
+       x="Ohnolog copy", 
+       y="Variability rank in zebrafish") +
+  theme_bw()
+```
+
+
+#### Expression sharing
+```{r}
+## Expression sharing
+jack.bind.ohno.sharing.major <- jack.bind.ohno.major %>%
+  dplyr::filter(GeneID %in% gar.zebrafish.triplets.cluster$Major[
+    gar.zebrafish.triplets.cluster$ExprCluster=="expression sharing"])
+
+jack.bind.ohno.sharing.minor <- jack.bind.ohno.minor %>%
+  dplyr::filter(GeneID %in% gar.zebrafish.triplets.cluster$Minor[
+    gar.zebrafish.triplets.cluster$ExprCluster=="expression sharing"])
+
+jack.bind.ohno.sharing.major$Copy <- rep("Major", nrow(jack.bind.ohno.sharing.major))
+jack.bind.ohno.sharing.minor$Copy <- rep("minor", nrow(jack.bind.ohno.sharing.minor))
+
+jack.bind.ohno.sharing.major$ExprCluster <- 
+  rep("expression sharing", nrow(jack.bind.ohno.sharing.major))
+jack.bind.ohno.sharing.minor$ExprCluster <-
+  rep("expression sharing", nrow(jack.bind.ohno.sharing.minor))
+
+jack.bind.ohno.sharing<- 
+  dplyr::bind_rows(jack.bind.ohno.sharing.major, jack.bind.ohno.sharing.minor)
+```
+
+
+##### Summary
+```{r}
+# Expression level
+summary(jack.bind.ohno.sharing.major$Mean_Mean)
+summary(jack.bind.ohno.sharing.minor$Mean_Mean)
+
+# Residual variation
+summary(jack.bind.ohno.sharing.major$Mean_Resid_Log2CV)
+summary(jack.bind.ohno.sharing.minor$Mean_Resid_Log2CV)
+
+# Variability rank
+summary(jack.bind.ohno.sharing.major$Mean_Local_Rank_Log2CV)
+summary(jack.bind.ohno.sharing.minor$Mean_Local_Rank_Log2CV)
+```
+
+
+##### Boxplot
+```{r fig.width=12, fig.height=9}
+ggplot(jack.bind.ohno.sharing,
+       aes(x=Copy, 
+           y=Mean_Local_Rank_Log2CV, 
+           fill=Copy)) +
+  stat_boxplot(geom='errorbar') +
+  geom_boxplot(notch=TRUE) +
+  geom_hline(yintercept=mean(jack.bind.ohno.sharing$Mean_Local_Rank_Log2CV), 
+             linetype=2, size=0.3) +
+  stat_compare_means(label="p.signif", method="wilcox.test", 
+                     label.y=1.02) +
+  ylim(c(-0.05,1.05)) +
+  stat_summary(fun.data=annotate_median, geom="text", fun=median,
+               position=position_dodge(width=0.75), size=3.5) +
+  stat_summary(fun.data=annotate_n_bottom, geom="text", fun=median,
+               position=position_dodge(width=0.75), vjust=-0.2, size=3.5) +
+  facet_wrap(vars(Tissue,Sex)) +
+  labs(title="Expression sharing",
+       x="Ohnolog copy", 
+       y="Variability rank in zebrafish") +
+  theme_bw()
+```
+
+
+#### Major-minor switch / Specialization
+```{r}
+## Major-minor switch / Specialization
+jack.bind.ohno.switch.major <- jack.bind.ohno.major %>%
+  dplyr::filter(GeneID %in% gar.zebrafish.triplets.cluster$Major[
+    gar.zebrafish.triplets.cluster$ExprCluster=="major-minor switch"])
+
+jack.bind.ohno.switch.minor <- jack.bind.ohno.minor %>%
+  dplyr::filter(GeneID %in% gar.zebrafish.triplets.cluster$Minor[
+    gar.zebrafish.triplets.cluster$ExprCluster=="major-minor switch"])
+
+jack.bind.ohno.switch.major$Copy <- rep("Major", nrow(jack.bind.ohno.switch.major))
+jack.bind.ohno.switch.minor$Copy <- rep("minor", nrow(jack.bind.ohno.switch.minor))
+
+jack.bind.ohno.switch.major$ExprCluster <- 
+  rep("major-minor switch", nrow(jack.bind.ohno.switch.major))
+jack.bind.ohno.switch.minor$ExprCluster <-
+  rep("major-minor switch", nrow(jack.bind.ohno.switch.minor))
+
+jack.bind.ohno.switch<- 
+  dplyr::bind_rows(jack.bind.ohno.switch.major, jack.bind.ohno.switch.minor)
+```
+
+
+##### Summary
+```{r}
+# Expression level
+summary(jack.bind.ohno.switch.major$Mean_Mean)
+summary(jack.bind.ohno.switch.minor$Mean_Mean)
+
+# Residual variation
+summary(jack.bind.ohno.switch.major$Mean_Resid_Log2CV)
+summary(jack.bind.ohno.switch.minor$Mean_Resid_Log2CV)
+
+# Variability rank
+summary(jack.bind.ohno.switch.major$Mean_Local_Rank_Log2CV)
+summary(jack.bind.ohno.switch.minor$Mean_Local_Rank_Log2CV)
+```
+
+
+##### Boxplot
+```{r fig.width=12, fig.height=9}
+ggplot(jack.bind.ohno.switch,
+       aes(x=Copy, 
+           y=Mean_Local_Rank_Log2CV, 
+           fill=Copy)) +
+  stat_boxplot(geom='errorbar') +
+  geom_boxplot(notch=TRUE) +
+  geom_hline(yintercept=mean(jack.bind.ohno.switch$Mean_Local_Rank_Log2CV), 
+             linetype=2, size=0.3) +
+  stat_compare_means(label="p.signif", method="wilcox.test", 
+                     label.y=1.02) +
+  ylim(c(-0.05,1.05)) +
+  stat_summary(fun.data=annotate_median, geom="text", fun=median,
+               position=position_dodge(width=0.75), size=3.5) +
+  stat_summary(fun.data=annotate_n_bottom, geom="text", fun=median,
+               position=position_dodge(width=0.75), vjust=-0.2, size=3.5) +
+  facet_wrap(vars(Tissue,Sex)) +
+  labs(title="Major-minor switch",
+       x="Ohnolog copy", 
+       y="Variability rank in zebrafish") +
+  theme_bw()
+```
+
+#### All ohnolog clusters
+```{r}
+jack.bind.ohno.clusters <-
+  dplyr::bind_rows(jack.bind.one2one, 
+                   jack.bind.ohno.dominant, 
+                   jack.bind.ohno.sharing, 
+                   jack.bind.ohno.switch)
+
+# Add group_by(GeneID) so that genes expressed across more conditions are not over-represented
+jack.bind.ohno.clusters.grouped <- jack.bind.ohno.clusters %>%
+  dplyr::filter(N_Conditions>3) %>%
+  dplyr::group_by(GeneID, Sex, Ortholog, OrthologBias, Biotype, Copy, ExprCluster) %>%
+  dplyr::summarise(
+    Median_Mean=median(Mean_Mean),
+    Median_ResidVar=median(Mean_Resid_Log2CV),
+    Median_MeanVarRank=median(Mean_Local_Rank_Log2CV),
+    .groups="keep"
+  ) %>%
+  dplyr::ungroup()
+
+jack.bind.ohno.clusters.grouped$ExprCluster <- 
+  factor(jack.bind.ohno.clusters.grouped$ExprCluster,
+         levels=c("major-favored","expression sharing","major-minor switch","singleton"))
+
+
+# Abbreviate cluster labels for plotting
+ClustCode <- 
+  c("major-favored"="major", "expression sharing"="sharing", "major-minor switch"="switch",
+    "singleton"="singleton")
+
+jack.bind.ohno.clusters.grouped$ClustCode <-
+  vapply(jack.bind.ohno.clusters.grouped$ExprCluster, FUN.VALUE=character(1), FUN=function(c) {
+    ClustCode[[c]]
+  })
+
+jack.bind.ohno.clusters.grouped$ClustCode <-
+  factor(jack.bind.ohno.clusters.grouped$ClustCode, levels=c("major","sharing","switch","singleton"))
+```
+
+
+##### **Figure 6B, Figure S11B** - Boxplot
+```{r fig.width=15, fig.height=9}
+comparisons <- list(c("major","singleton"),
+                    c("sharing", "singleton"),
+                    c("switch","singleton"))
+
+
+custom_theme <- 
+  theme(plot.title=element_markdown(size=22, hjust=0.5),
+        strip.text=element_text(size=22),
+        axis.title=element_text(size=22),
+        axis.text.x=element_text(size=20),
+        axis.text.y=element_text(size=20),
+        panel.spacing=unit(1,"lines"),
+        legend.title=element_text(size=20),
+        legend.text=element_text(size=20))
+
+fill.colors <- c("Major"="#F8766D", "minor"="#00BFC4", "singleton"="#D89000")
+
+
+# Expression level
+ggplot(jack.bind.ohno.clusters.grouped,
+       aes(x=ClustCode, 
+           y=Median_Mean, 
+           fill=Copy)) +
+  stat_boxplot(geom='errorbar') +
+  geom_boxplot(notch=TRUE) +
+  scale_fill_manual(values=fill.colors) +
+  geom_hline(yintercept=median(jack.bind.ohno.clusters.grouped$Median_Mean), 
+             linetype=2, size=0.3) +
+  #geom_line(aes(group=Ortholog), color="gray", size=0.5) +
+  stat_compare_means(label="p", method="wilcox.test", size=7) +
+  stat_summary(fun.data=annotate_median, geom="text", fun=median,
+               position=position_dodge(width=0.75), size=7) +
+  stat_summary(fun.data=annotate_n_bottom, geom="text", fun=median,
+               position=position_dodge(width=0.75), vjust=-0.2, size=7) +
+  facet_wrap(vars(Sex), scale="free_y") +
+  labs(title="All clusters",
+       x="Gene category in zebrafish", 
+       y="Expression level in zebrafish") +
+  theme_bw() +
+  custom_theme
+
+
+# Residual variation
+ggplot(jack.bind.ohno.clusters.grouped,
+       aes(x=ClustCode, 
+           y=Median_ResidVar, 
+           fill=Copy)) +
+  stat_boxplot(geom='errorbar') +
+  geom_boxplot(notch=TRUE) +
+  scale_fill_manual(values=fill.colors) +
+  geom_hline(yintercept=median(jack.bind.ohno.clusters.grouped$Median_ResidVar), 
+             linetype=2, size=0.3) +
+  #geom_line(aes(group=Ortholog), color="gray", size=0.5) +
+  stat_compare_means(label="p", method="wilcox.test", size=7) +
+  stat_summary(fun.data=annotate_median, geom="text", fun=median,
+               position=position_dodge(width=0.75), size=7) +
+  stat_summary(fun.data=annotate_n_bottom, geom="text", fun=median,
+               position=position_dodge(width=0.75), vjust=-0.2, size=7) +
+  facet_wrap(vars(Sex), scale="free_y") +
+  labs(title="All clusters",
+       x="Gene category in zebrafish", 
+       y="Residual variation in zebrafish") +
+  theme_bw() +
+  custom_theme
+
+
+# Variability rank
+## Figure 6B, Figure S11B
+ggplot(jack.bind.ohno.clusters.grouped,
+       aes(x=ClustCode, 
+           y=Median_MeanVarRank, 
+           fill=Copy)) +
+  stat_boxplot(geom='errorbar') +
+  geom_boxplot(notch=TRUE) +
+  scale_fill_manual(values=fill.colors) +
+  geom_hline(yintercept=median(jack.bind.ohno.clusters.grouped$Median_MeanVarRank), 
+             linetype=2, size=0.3) +
+  #geom_line(aes(group=Ortholog), color="gray", size=0.5) +
+  stat_compare_means(label="p", method="wilcox.test",
+                     label.y=-0.05, size=7) +
+  stat_compare_means(label="p", method="wilcox.test",
+                     comparisons=comparisons, size=7) +
+  #ylim(c(-0.05,1.05)) +
+  stat_summary(fun.data=annotate_median, geom="text", fun=median,
+               position=position_dodge(width=0.75), size=7) +
+  facet_wrap(vars(Sex), scale="free_y") +
+  labs(title="All clusters",
+       x="Gene category in zebrafish", 
+       y="Variability rank in zebrafish") +
+  theme_bw() +
+  custom_theme
+
+```
+ 
+ 
+##### Grouped by cluster - sex
+```{r fig.width=15, fig.height=9}
+ref.group <- "singleton"
+
+comparisons <- list(c("major","singleton"),
+                    c("sharing", "singleton"),
+                    c("switch","singleton"))
+
+custom_theme <- 
+  theme(plot.title=element_markdown(size=22, hjust=0.5),
+        strip.text=element_text(size=22),
+        axis.title=element_text(size=22),
+        axis.text.x=element_text(size=20),
+        axis.text.y=element_text(size=20),
+        panel.spacing=unit(1,"lines"),
+        legend.title=element_text(size=20),
+        legend.text=element_text(size=20))
+
+fill.colors <- 
+  c("major-favored"="#00B4F0","expression sharing"="#7CAE00",
+    "major-minor switch"="#C77CFF","singleton"="#D89000")
+
+
+# Expression level
+ggplot(jack.bind.ohno.clusters.grouped,
+       aes(x=ClustCode, 
+           y=Median_Mean, 
+           fill=ExprCluster)) +
+  stat_boxplot(geom='errorbar') +
+  geom_boxplot(notch=TRUE) +
+  scale_fill_manual(values=fill.colors) +
+  geom_hline(yintercept=mean(jack.bind.ohno.clusters.grouped$Median_Mean), 
+             linetype=2, size=0.3) +
+  stat_compare_means(label="p", method="wilcox.test", 
+                     comparisons=comparisons, size=7) +
+  stat_summary(fun.data=annotate_median, geom="text", fun=median,
+               position=position_dodge(width=0.75), size=7) +
+  stat_summary(fun.data=annotate_n_bottom, geom="text", fun=median,
+               position=position_dodge(width=0.75), vjust=-0.2, size=7) +
+  facet_wrap(vars(Sex)) +
+  labs(title="All clusters",
+       x="Gene category in zebrafish", 
+       y="Expression level in zebrafish",
+       fill="Category") +
+  theme_bw() +
+  custom_theme
+
+
+# Residual variation
+ggplot(jack.bind.ohno.clusters.grouped,
+       aes(x=ClustCode, 
+           y=Median_ResidVar, 
+           fill=ExprCluster)) +
+  stat_boxplot(geom='errorbar') +
+  geom_boxplot(notch=TRUE) +
+  scale_fill_manual(values=fill.colors) +
+  geom_hline(yintercept=mean(jack.bind.ohno.clusters.grouped$Median_ResidVar), 
+             linetype=2, size=0.3) +
+  stat_compare_means(label="p", method="wilcox.test",
+                     comparisons=comparisons, size=7) +
+  stat_summary(fun.data=annotate_median, geom="text", fun=median,
+               position=position_dodge(width=0.75), size=7) +
+  stat_summary(fun.data=annotate_n_bottom, geom="text", fun=median,
+               position=position_dodge(width=0.75), vjust=-0.2, size=7) +
+  facet_wrap(vars(Sex)) +
+  labs(title="All clusters",
+       x="Gene category in zebrafish", 
+       y="Residual variation in zebrafish",
+       fill="Category") +
+  theme_bw() +
+  custom_theme
+
+
+# Variability rank
+ggplot(jack.bind.ohno.clusters.grouped,
+       aes(x=ClustCode, 
+           y=Median_MeanVarRank, 
+           fill=ExprCluster)) +
+  stat_boxplot(geom='errorbar') +
+  geom_boxplot(notch=TRUE) +
+  scale_fill_manual(values=fill.colors) +
+  geom_hline(yintercept=mean(jack.bind.ohno.clusters.grouped$Median_MeanVarRank), 
+             linetype=2, size=0.3) +
+  stat_compare_means(label="p", method="wilcox.test",
+                     comparisons=comparisons, size=7) +
+  #ylim(c(-0.05,1.05)) +
+  stat_summary(fun.data=annotate_median, geom="text", fun=median,
+               position=position_dodge(width=0.75), size=7) +
+  stat_summary(fun.data=annotate_n_bottom, geom="text", fun=median,
+               position=position_dodge(width=0.75), vjust=-0.2, size=7) +
+  facet_wrap(vars(Sex)) +
+  labs(title="All clusters",
+       x="Gene category in zebrafish", 
+       y="Variability rank in zebrafish",
+       fill="Category") +
+  theme_bw() +
+  custom_theme
+
+```
+ 
+##### Grouped by cluster - outgroup organ bias - sex
+```{r fig.width=14, fig.height=14}
+
+ref.group <- "singleton"
+
+comparisons <- list(c("major","singleton"),
+                    c("sharing", "singleton"),
+                    c("switch","singleton"))
+
+
+custom_theme <- 
+  theme(plot.title=element_markdown(size=22, hjust=0.5),
+        strip.text=element_text(size=22),
+        axis.title=element_text(size=22),
+        axis.text.x=element_text(size=20),
+        axis.text.y=element_text(size=20),
+        panel.spacing=unit(1,"lines"),
+        legend.title=element_text(size=20),
+        legend.text=element_text(size=20))
+
+fill.colors <- 
+  c("major-favored"="#00B4F0","expression sharing"="#7CAE00",
+    "major-minor switch"="#C77CFF","singleton"="#D89000")
+
+
+# Expression level
+ggplot(jack.bind.ohno.clusters.grouped,
+       aes(x=ClustCode, 
+           y=Median_Mean, 
+           fill=ExprCluster)) +
+  stat_boxplot(geom='errorbar') +
+  geom_boxplot(notch=TRUE) +
+  scale_fill_manual(values=fill.colors) +
+  geom_hline(yintercept=mean(jack.bind.ohno.clusters.grouped$Median_Mean), 
+             linetype=2, size=0.3) +
+  stat_compare_means(label="p", method="wilcox.test", 
+                     comparisons=comparisons, size=7) +
+  stat_summary(fun.data=annotate_median, geom="text", fun=median,
+               position=position_dodge(width=0.75), size=7) +
+  stat_summary(fun.data=annotate_n_bottom, geom="text", fun=median,
+               position=position_dodge(width=0.75), vjust=-0.2, size=7) +
+  facet_wrap(vars(OrthologBias, Sex)) +
+  labs(title="All clusters",
+       x="Gene category in zebrafish", 
+       y="Expression level in zebrafish",
+       fill="Category") +
+  theme_bw() +
+  custom_theme
+
+
+# Residual variation
+ggplot(jack.bind.ohno.clusters.grouped,
+       aes(x=ClustCode, 
+           y=Median_ResidVar, 
+           fill=ExprCluster)) +
+  stat_boxplot(geom='errorbar') +
+  geom_boxplot(notch=TRUE) +
+  scale_fill_manual(values=fill.colors) +
+  geom_hline(yintercept=mean(jack.bind.ohno.clusters.grouped$Median_ResidVar), 
+             linetype=2, size=0.3) +
+  stat_compare_means(label="p", method="wilcox.test",
+                     comparisons=comparisons, size=7) +
+  stat_summary(fun.data=annotate_median, geom="text", fun=median,
+               position=position_dodge(width=0.75), size=7) +
+  stat_summary(fun.data=annotate_n_bottom, geom="text", fun=median,
+               position=position_dodge(width=0.75), vjust=-0.2, size=7) +
+  facet_wrap(vars(OrthologBias, Sex)) +
+  labs(title="All clusters",
+       x="Gene category in zebrafish", 
+       y="Residual variation in zebrafish",
+       fill="Category") +
+  theme_bw() +
+  custom_theme
+
+
+# Variability rank
+ggplot(jack.bind.ohno.clusters.grouped,
+       aes(x=ClustCode, 
+           y=Median_MeanVarRank, 
+           fill=ExprCluster)) +
+  stat_boxplot(geom='errorbar') +
+  geom_boxplot(notch=TRUE) +
+  scale_fill_manual(values=fill.colors) +
+  geom_hline(yintercept=mean(jack.bind.ohno.clusters.grouped$Median_MeanVarRank), 
+             linetype=2, size=0.3) +
+  stat_compare_means(label="p", method="wilcox.test",
+                     comparisons=comparisons, size=7) +
+  #ylim(c(-0.05,1.05)) +
+  stat_summary(fun.data=annotate_median, geom="text", fun=median,
+               position=position_dodge(width=0.75), size=7) +
+  stat_summary(fun.data=annotate_n_bottom, geom="text", fun=median,
+               position=position_dodge(width=0.75), vjust=-0.2, size=7) +
+  facet_wrap(vars(OrthologBias, Sex)) +
+  labs(title="All clusters",
+       x="Gene category in zebrafish", 
+       y="Variability rank in zebrafish",
+       fill="Category") +
+  theme_bw() +
+  custom_theme
+
+
+```
+
+
+## Expression specificity
+
+### Filter expression specificity by major and minor copy
+```{r}
+tau.one2one <- expr.rank.top.tau.ingroup[,c("GeneID","tau")] %>%
+  dplyr::inner_join(one2one.ortho[,c("LOC","DRE")], by=c("GeneID"="DRE"))
+tau.one2one$ExprCluster <- rep("singleton", nrow(tau.one2one))
+tau.one2one$Copy <- rep("singleton", nrow(tau.one2one))
+
+tau.major <- expr.rank.top.tau.ingroup[,c("GeneID","tau")] %>%
+  dplyr::inner_join(gar.zebrafish.triplets.cluster[,c("LOC","Major","ExprCluster")],
+                    by=c("GeneID"="Major")) %>%
+  dplyr::filter(ExprCluster!="")
+tau.major$Copy <- rep("Major", nrow(tau.major))
+
+tau.minor <- expr.rank.top.tau.ingroup[,c("GeneID","tau")] %>%
+  dplyr::inner_join(gar.zebrafish.triplets.cluster[,c("LOC","Minor","ExprCluster")],
+                    by=c("GeneID"="Minor")) %>%
+  dplyr::filter(ExprCluster!="")
+tau.minor$Copy <- rep("minor", nrow(tau.minor))
+
+tau.major.minor.one2one <-
+  dplyr::bind_rows(tau.major, tau.minor, tau.one2one)
+
+tau.major.minor.one2one <- tau.major.minor.one2one %>%
+  dplyr::inner_join(outgroup.organ.bias[,c("GeneID","tau","TissueBias")],
+                    by=c("LOC"="GeneID"), suffix=c("","_LOC"))
+
+
+# Rearrange factor levels for plotting
+tau.major.minor.one2one$ExprCluster <- 
+  factor(tau.major.minor.one2one$ExprCluster,
+         levels=c("major-favored","expression sharing","major-minor switch","singleton"))
+
+tau.major.minor.one2one$TissueBias <-
+  factor(tau.major.minor.one2one$TissueBias, levels=c("broad","biased"))
+
+
+# Abbreviate cluster labels for plotting
+tau.major.minor.one2one$ClustCode <-
+  vapply(tau.major.minor.one2one$ExprCluster, FUN.VALUE=character(1), FUN=function(c) {
+    ClustCode[[c]]
+  })
+
+tau.major.minor.one2one$ClustCode <-
+  factor(tau.major.minor.one2one$ClustCode, levels=c("major","sharing","switch","singleton"))
+
+
+```
+
+
+```{r}
+# Include outgroup
+tau.outgroup <- 
+  data.frame("GeneID"=tau.major.minor.one2one$LOC,
+             "tau"=tau.major.minor.one2one$tau_LOC,
+             "LOC"=tau.major.minor.one2one$LOC,
+             "ExprCluster"=tau.major.minor.one2one$ExprCluster,
+             "Copy"=rep("outgroup",nrow(tau.major.minor.one2one)),
+             "tau_LOC"=tau.major.minor.one2one$tau_LOC,
+             "TissueBias"=tau.major.minor.one2one$TissueBias) %>%
+  dplyr::distinct()
+
+tau.major.minor.one2one.outgroup <- tau.major.minor.one2one %>%
+  dplyr::bind_rows(tau.outgroup)
+
+tau.major.minor.one2one.outgroup$ExprCluster <- 
+  factor(tau.major.minor.one2one.outgroup$ExprCluster,
+         levels=c("major-favored","expression sharing","major-minor switch","singleton","outgroup"))
+
+
+# Abbreviate cluster labels for plotting
+tau.major.minor.one2one.outgroup$ClustCode <-
+  vapply(tau.major.minor.one2one.outgroup$ExprCluster, FUN.VALUE=character(1), FUN=function(c) {
+    ClustCode[[c]]
+  })
+
+tau.major.minor.one2one.outgroup$ClustCode <-
+  factor(tau.major.minor.one2one.outgroup$ClustCode, levels=c("major","sharing","switch","singleton","outgroup"))
+
+
+tau.major.minor.one2one.outgroup$Copy <-
+  factor(tau.major.minor.one2one.outgroup$Copy, levels=c("Major","minor","singleton","outgroup"))
+
+```
+
+
+
+### Boxplot
+```{r fig.width=15, fig.height=9}
+
+comparisons <- list(c("major","singleton"),
+                    c("sharing", "singleton"),
+                    c("switch","singleton"))
+
+custom_theme <- 
+  theme(plot.title=element_markdown(size=22, hjust=0.5),
+        strip.text=element_text(size=22),
+        axis.title=element_text(size=22),
+        axis.text.x=element_text(size=20),
+        axis.text.y=element_text(size=20),
+        panel.spacing=unit(1,"lines"),
+        legend.title=element_text(size=20),
+        legend.text=element_text(size=20))
+
+fill.colors <- c("Major"="#F8766D", "minor"="#00BFC4", "singleton"="#D89000")
+
+
+ggplot(tau.major.minor.one2one,
+       aes(x=ClustCode, 
+           y=tau, 
+           fill=Copy)) +
+  stat_boxplot(geom='errorbar') +
+  geom_boxplot(notch=TRUE) +
+  scale_fill_manual(values=fill.colors) +
+  geom_hline(yintercept=median(tau.major.minor.one2one$tau), 
+             linetype=2, size=0.3) +
+  #geom_line(aes(group=LOC), color="gray", size=0.5) +
+  stat_compare_means(label="p", method="wilcox.test",
+                     label.y=-0.02, size=6) +
+  stat_compare_means(label="p", method="wilcox.test",
+                     comparisons=comparisons, size=7) +
+  #ylim(c(-0.05,1.05)) +
+  stat_summary(fun.data=annotate_median, geom="text", fun=median,
+               position=position_dodge(width=0.75), size=7) +
+  #stat_summary(fun.data=annotate_n_bottom, geom="text", fun=median,
+  #             position=position_dodge(width=0.75), size=5) +
+  facet_wrap(vars(TissueBias)) +
+  labs(title="All clusters",
+       x="Gene category in zebrafish", 
+       y="Expression specificity (tau) in zebrafish") +
+  theme_bw() +
+  custom_theme
+```
+
+
+## **Figure 6C.1**
+```{r fig.width=18, fig.height=9}
+fill.colors <- c("Major"="#F8766D", "minor"="#00BFC4", "outgroup"="#F9F9F9")
+
+comparisons <- list(c("Major","minor"),c("minor","outgroup"),c("Major","outgroup"))
+
+custom_theme <- 
+  theme(plot.title=element_markdown(size=22, hjust=0.5),
+        strip.text=element_text(size=22),
+        axis.title=element_text(size=22),
+        axis.text.x=element_text(size=20),
+        axis.text.y=element_text(size=20),
+        panel.spacing=unit(1,"lines"),
+        legend.title=element_text(size=20),
+        legend.text=element_text(size=20))
+
+
+ggplot(tau.major.minor.one2one.outgroup[tau.major.minor.one2one.outgroup$ExprCluster!="singleton",],
+       aes(x=Copy, 
+           y=tau, 
+           fill=Copy)) +
+  stat_boxplot(geom='errorbar') +
+  geom_boxplot(notch=TRUE) +
+  scale_fill_manual(values=fill.colors) +
+  geom_hline(yintercept=median(tau.major.minor.one2one$tau), # Excluding outgroup tau
+             linetype=2, size=0.3) +
+  #geom_line(aes(group=LOC), color="gray", size=0.5) +
+  stat_compare_means(label="p", method="wilcox.test", 
+                     comparisons=comparisons, size=7) +
+  ylim(c(0.0,1.3)) +
+  stat_summary(fun.data=annotate_median, geom="text", fun=median,
+               position=position_dodge(width=0.75), size=7) +
+  stat_summary(fun.data=annotate_n_bottom, geom="text", fun=median,
+               position=position_dodge(width=0.75), vjust=-0.2, size=7) +
+  facet_wrap(vars(ExprCluster), scale="free_x", nrow=1) +
+  labs(x="Gene category", 
+       y="Expression specificity (tau)") +
+  theme_bw() +
+  custom_theme
+
+```
+
+
+## **Figure 6C.2**
+```{r fig.width=6, fig.height=9}
+fill.colors <- c("Major"="#F8766D", "minor"="#00BFC4", "singleton"="#D89000", "outgroup"="#F9F9F9")
+
+comparisons <- list(c("singleton","outgroup"))
+
+custom_theme <- 
+  theme(plot.title=element_markdown(size=22, hjust=0.5),
+        strip.text=element_text(size=22),
+        axis.title=element_text(size=22),
+        axis.text.x=element_text(size=20),
+        axis.text.y=element_text(size=20),
+        panel.spacing=unit(1,"lines"),
+        legend.title=element_text(size=20),
+        legend.text=element_text(size=20))
+
+ggplot(tau.major.minor.one2one.outgroup[tau.major.minor.one2one.outgroup$ExprCluster=="singleton",],
+       aes(x=Copy, 
+           y=tau, 
+           fill=Copy)) +
+  stat_boxplot(geom='errorbar') +
+  geom_boxplot(notch=TRUE) +
+  scale_fill_manual(values=fill.colors) +
+  geom_hline(yintercept=median(tau.major.minor.one2one$tau), # Excluding outgroup tau
+             linetype=2, size=0.3) +
+  stat_compare_means(label="p", method="wilcox.test", 
+                     comparisons=comparisons, size=7) +
+  ylim(c(0.0,1.3)) +
+  stat_summary(fun.data=annotate_median, geom="text", fun=median,
+               position=position_dodge(width=0.75), size=7) +
+  stat_summary(fun.data=annotate_n_bottom, geom="text", fun=median,
+               position=position_dodge(width=0.75), vjust=-0.2, size=7) +
+  facet_wrap(vars(ExprCluster), scale="free_x", nrow=1) +
+  labs(x="Gene category", 
+       y="Expression specificity (tau)") +
+  theme_bw() +
+  custom_theme
+```
+
+
+
+```{r fig.width=18, fig.height=18}
+fill.colors <- c("Major"="#F8766D", "minor"="#00BFC4", "outgroup"="#F9F9F9")
+
+comparisons <- list(c("Major","minor"),c("minor","outgroup"),c("Major","outgroup"))
+
+custom_theme <- 
+  theme(plot.title=element_markdown(size=22, hjust=0.5),
+        strip.text=element_text(size=22),
+        axis.title=element_text(size=22),
+        axis.text.x=element_text(size=20),
+        axis.text.y=element_text(size=20),
+        panel.spacing=unit(1,"lines"),
+        legend.title=element_text(size=20),
+        legend.text=element_text(size=20))
+
+
+# We are biasing the pattern by imposing a cutoff on tau in the outgroup
+ggplot(tau.major.minor.one2one.outgroup[tau.major.minor.one2one.outgroup$ExprCluster!="singleton",],
+       aes(x=Copy, 
+           y=tau, 
+           fill=Copy)) +
+  stat_boxplot(geom='errorbar') +
+  geom_boxplot(notch=TRUE) +
+  scale_fill_manual(values=fill.colors) +
+  geom_hline(yintercept=median(tau.major.minor.one2one$tau), # Excluding outgroup tau
+             linetype=2, size=0.3) +
+  #geom_line(aes(group=LOC), color="gray", size=0.5) +
+  stat_compare_means(label="p", method="wilcox.test", 
+                     comparisons=comparisons, size=7) +
+  ylim(c(0.0,1.3)) +
+  stat_summary(fun.data=annotate_median, geom="text", fun=median,
+               position=position_dodge(width=0.75), size=7) +
+  stat_summary(fun.data=annotate_n_bottom, geom="text", fun=median,
+               position=position_dodge(width=0.75), vjust=-0.2, size=7) +
+  facet_wrap(vars(TissueBias, ExprCluster), scale="free_x", nrow=2) +
+  labs(x="Gene category", 
+       y="Expression specificity (tau)") +
+  theme_bw() +
+  custom_theme
+```
+
+
+
+```{r fig.width=6, fig.height=18}
+fill.colors <- c("Major"="#F8766D", "minor"="#00BFC4", "singleton"="#D89000", "outgroup"="#F9F9F9")
+
+comparisons <- list(c("outgroup","singleton"))
+
+custom_theme <- 
+  theme(plot.title=element_markdown(size=22, hjust=0.5),
+        strip.text=element_text(size=22),
+        axis.title=element_text(size=22),
+        axis.text.x=element_text(size=20),
+        axis.text.y=element_text(size=20),
+        panel.spacing=unit(1,"lines"),
+        legend.title=element_text(size=20),
+        legend.text=element_text(size=20))
+
+
+ggplot(tau.major.minor.one2one.outgroup[tau.major.minor.one2one.outgroup$ExprCluster=="singleton",],
+       aes(x=Copy, 
+           y=tau, 
+           fill=Copy)) +
+  stat_boxplot(geom='errorbar') +
+  geom_boxplot(notch=TRUE) +
+  scale_fill_manual(values=fill.colors) +
+  geom_hline(yintercept=median(tau.major.minor.one2one$tau), # Excluding outgroup tau
+             linetype=2, size=0.3) +
+  stat_compare_means(label="p", method="wilcox.test", 
+                     comparisons=comparisons, size=7) +
+  ylim(c(-0.05,1.2)) +
+  stat_summary(fun.data=annotate_median, geom="text", fun=median,
+               position=position_dodge(width=0.75), size=7) +
+  stat_summary(fun.data=annotate_n_bottom, geom="text", fun=median,
+               position=position_dodge(width=0.75), vjust=-0.2, size=7) +
+  facet_wrap(vars(TissueBias,ExprCluster), scale="free_x", nrow=2) +
+  labs(title="All clusters",
+       x="Gene category in zebrafish", 
+       y="Expression specificity (tau)") +
+  theme_bw() +
+  custom_theme
+```
+
+
+### Compare top organ for organ-biased genes
+
+#### Ohnologs
+```{r}
+top.organ.ohnologs <- tau.major.minor.one2one %>%
+  dplyr::filter(TissueBias=="biased") %>%
+  dplyr::inner_join(expr.rank.top.tau.ingroup[,c("GeneID","PrimaryTissue")], by="GeneID")
+
+top.organ.outgroup <- tau.outgroup %>%
+  dplyr::filter(TissueBias=="biased") %>%
+  dplyr::inner_join(expr.rank.top.tau.outgroup[,c("GeneID","PrimaryTissue")], by="GeneID")
+```
+
+
+```{r}
+top.organ.combined <-
+  gar.zebrafish.triplets.cluster[,c("LOC","Major","Minor","LOC_TissueBias","LOC_PrimaryTissue","ExprCluster")] %>%
+  dplyr::filter(LOC_TissueBias=="biased") %>%
+  dplyr::filter(ExprCluster!="") %>%
+  dplyr::left_join(expr.rank.top.tau.ingroup[,c("GeneID","PrimaryTissue")], by=c("Major"="GeneID"))
+colnames(top.organ.combined)[ncol(top.organ.combined)] <- "Major_PrimaryTissue"
+
+top.organ.combined <- top.organ.combined %>%
+  dplyr::left_join(expr.rank.top.tau.ingroup[,c("GeneID","PrimaryTissue")], by=c("Minor"="GeneID"))
+colnames(top.organ.combined)[ncol(top.organ.combined)] <- "Minor_PrimaryTissue"
+
+top.organ.combined$LOC_SecondaryTissue <-
+  vapply(top.organ.combined$LOC, FUN.VALUE=character(1), FUN=function(g) {
+    expr.rank.pivot.outgroup$Tissue[expr.rank.pivot.outgroup$GeneID==g & expr.rank.pivot.outgroup$ExpRank==2]
+  })
+
+top.organ.combined$Major_SecondaryTissue <-
+  vapply(top.organ.combined$Major, FUN.VALUE=character(1), FUN=function(g) {
+    expr.rank.pivot.ingroup$Tissue[expr.rank.pivot.ingroup$GeneID==g & expr.rank.pivot.ingroup$ExpRank==2]
+  })  
+
+top.organ.combined$Minor_SecondaryTissue <-
+  vapply(top.organ.combined$Minor, FUN.VALUE=character(1), FUN=function(g) {
+    expr.rank.pivot.ingroup$Tissue[expr.rank.pivot.ingroup$GeneID==g & expr.rank.pivot.ingroup$ExpRank==2]
+  })
+
+# Rearrange columns
+top.organ.combined <- 
+  top.organ.combined[,c("LOC","Major","Minor","ExprCluster",
+                        "LOC_TissueBias","LOC_PrimaryTissue","LOC_SecondaryTissue",
+                        "Major_PrimaryTissue","Major_SecondaryTissue",
+                        "Minor_PrimaryTissue","Minor_SecondaryTissue")]
+
+# Add condition to check for "gonads", "ovary", "testis"
+top.organ.combined$Match_LOC_Major <-
+  apply(top.organ.combined, MARGIN=1, FUN=function(r) {
+    if (r[["LOC_PrimaryTissue"]] %in% r[c("Major_PrimaryTissue","Major_SecondaryTissue")]) { TRUE }
+    else if (r[["LOC_SecondaryTissue"]] %in% r[c("Major_PrimaryTissue","Major_SecondaryTissue")]) { TRUE }
+    else if ("gonads" %in% r[c("LOC_PrimaryTissue","LOC_SecondaryTissue")]) {
+      if ("ovary" %in% r[c("Major_PrimaryTissue","Major_SecondaryTissue")]) { TRUE }
+      else if ("testis" %in% r[c("Major_PrimaryTissue","Major_SecondaryTissue")]) { TRUE }
+      else { FALSE }
+    }
+    else { FALSE }
+  })
+
+top.organ.combined$Match_LOC_Minor <-
+  apply(top.organ.combined, MARGIN=1, FUN=function(r) {
+    if (r[["LOC_PrimaryTissue"]] %in% r[c("Minor_PrimaryTissue","Minor_SecondaryTissue")]) { TRUE }
+    else if (r[["LOC_SecondaryTissue"]] %in% r[c("Minor_PrimaryTissue","Minor_SecondaryTissue")]) { TRUE }
+    else if ("gonads" %in% r[c("LOC_PrimaryTissue","LOC_SecondaryTissue")]) {
+      if ("ovary" %in% r[c("Minor_PrimaryTissue","Minor_SecondaryTissue")]) { TRUE }
+      else if ("testis" %in% r[c("Minor_PrimaryTissue","Minor_SecondaryTissue")]) { TRUE }
+      else { FALSE }
+    }
+    else { FALSE }
+  })
+
+top.organ.combined$Match_Major_Minor <-
+  apply(top.organ.combined, MARGIN=1, FUN=function(r) {
+    if (r[["Major_PrimaryTissue"]] %in% r[c("Minor_PrimaryTissue","Minor_SecondaryTissue")]) { TRUE }
+    else if (r[["Major_SecondaryTissue"]] %in% r[c("Minor_PrimaryTissue","Minor_SecondaryTissue")]) { TRUE }
+    else { FALSE }
+  })
+
+top.organ.combined$ExprCluster <-
+  factor(top.organ.combined$ExprCluster, levels=c("Major-favored","expression sharing","major-minor switch"))
+```
+
+
+```{r}
+dplyr::count(top.organ.combined, ExprCluster, Match_LOC_Major)
+```
+
+```{r}
+dplyr::count(top.organ.combined, ExprCluster, Match_LOC_Minor)
+```
+
+```{r}
+dplyr::count(top.organ.combined, ExprCluster, Match_Major_Minor)
+```
+
+
+#### Singletons
+```{r}
+top.organ.one2one <- one2one.ortho[,c("LOC","DRE")] %>%
+  dplyr::inner_join(outgroup.organ.bias[,c("GeneID","PrimaryTissue","TissueBias")], by=c("LOC"="GeneID")) %>%
+  dplyr::filter(TissueBias=="biased")
+
+top.organ.one2one <- top.organ.one2one[,c("LOC","DRE","TissueBias","PrimaryTissue")]
+colnames(top.organ.one2one) <- c("LOC","DRE","LOC_TissueBias","LOC_PrimaryTissue")
+
+top.organ.one2one <- top.organ.one2one %>%
+  dplyr::left_join(expr.rank.top.tau.ingroup[,c("GeneID","PrimaryTissue")], by=c("DRE"="GeneID")) %>%
+  dplyr::filter(LOC %in% expr.rank.pivot.outgroup$GeneID[expr.rank.pivot.outgroup$ExpRank==2]) %>%
+  dplyr::filter(DRE %in% expr.rank.pivot.ingroup$GeneID[expr.rank.pivot.ingroup$ExpRank==2])
+colnames(top.organ.one2one)[ncol(top.organ.one2one)] <- "DRE_PrimaryTissue"
+
+top.organ.one2one$LOC_SecondaryTissue <-
+  vapply(top.organ.one2one$LOC, FUN.VALUE=character(1), FUN=function(g) {
+    expr.rank.pivot.outgroup$Tissue[expr.rank.pivot.outgroup$GeneID==g & expr.rank.pivot.outgroup$ExpRank==2]
+  })
+
+top.organ.one2one$DRE_SecondaryTissue <-
+  vapply(top.organ.one2one$DRE, FUN.VALUE=character(1), FUN=function(g) {
+    expr.rank.pivot.ingroup$Tissue[expr.rank.pivot.ingroup$GeneID==g & expr.rank.pivot.ingroup$ExpRank==2]
+  })
+
+# Rearrange columns
+top.organ.one2one <- 
+  top.organ.one2one[,c("LOC","DRE","LOC_TissueBias",
+                       "LOC_PrimaryTissue","LOC_SecondaryTissue",
+                       "DRE_PrimaryTissue","DRE_SecondaryTissue")]
+
+# Add condition to check for "gonads", "ovary", "testis"
+top.organ.one2one$Match <-
+  apply(top.organ.one2one, MARGIN=1, FUN=function(r) {
+    if (r[["LOC_PrimaryTissue"]] %in% r[c("DRE_PrimaryTissue","DRE_SecondaryTissue")]) { TRUE }
+    else if (r[["LOC_SecondaryTissue"]] %in% r[c("DRE_PrimaryTissue","DRE_SecondaryTissue")]) { TRUE }
+    else if ("gonads" %in% r[c("LOC_PrimaryTissue","LOC_SecondaryTissue")]) {
+      if ("ovary" %in% r[c("DRE_PrimaryTissue","DRE_SecondaryTissue")]) { TRUE }
+      else if ("testis" %in% r[c("DRE_PrimaryTissue","DRE_SecondaryTissue")]) { TRUE }
+      else { FALSE }
+    }
+    else { FALSE }
+  })
+```
+
+```{r}
+dplyr::count(top.organ.one2one, Match)
+```
+
+
+## Selection on major and minor copies
+
+### Filter Selectome data by major and minor copy
+```{r}
+taxa <- c("Clupeocephala","Otomorpha", "Otophysi")
+
+
+selectome.one2one <- selectome %>%
+  dplyr::inner_join(one2one.ortho[,c("LOC","DRE")], by=c("GeneID"="DRE")) %>%
+  dplyr::filter(GeneID %in% one2one.ortho$DRE) %>%
+  dplyr::filter(Taxon %in% taxa)
+selectome.one2one$ExprCluster <- rep("singleton", nrow(selectome.one2one))
+selectome.one2one$Copy <- rep("singleton", nrow(selectome.one2one))
+
+selectome.major <- selectome %>%
+  dplyr::inner_join(gar.zebrafish.triplets.cluster[,c("LOC","Major","ExprCluster")],
+                    by=c("GeneID"="Major")) %>%
+  dplyr::filter(GeneID %in% gar.zebrafish.triplets.cluster$Major) %>%
+  dplyr::filter(ExprCluster!="") %>%
+  dplyr::filter(Taxon %in% taxa)
+selectome.major$Copy <- rep("Major", nrow(selectome.major))
+  
+selectome.major.one2one <-
+  dplyr::bind_rows(selectome.major, selectome.one2one)
+
+selectome.major.one2one$ExprCluster <- 
+  factor(selectome.major.one2one$ExprCluster,
+         levels=c("major-favored","expression sharing","major-minor switch","singleton"))
+
+
+# Abbreviate cluster labels for plotting
+ClustCode <- 
+  c("major-favored"="major", "expression sharing"="sharing", "major-minor switch"="switch",
+    "singleton"="singleton")
+
+selectome.major.one2one$ClustCode <-
+  vapply(selectome.major.one2one$ExprCluster, FUN.VALUE=character(1), FUN=function(c) {
+    ClustCode[[c]]
+  })
+
+selectome.major.one2one$ClustCode <-
+  factor(selectome.major.one2one$ClustCode, levels=c("major","sharing","switch","singleton"))
+
+
+```
+
+
+```{r}
+# We cannot distinguish omega0 of the major and minor copies
+selectome.minor <- selectome %>%
+  dplyr::inner_join(gar.zebrafish.triplets.cluster[,c("LOC","Minor","ExprCluster")],
+                    by=c("GeneID"="Minor")) %>%
+  dplyr::filter(GeneID %in% gar.zebrafish.triplets.cluster$Minor) %>%
+  dplyr::filter(ExprCluster!="") %>%
+  dplyr::filter(Taxon %in% taxa)
+selectome.minor$Copy <- rep("minor", nrow(selectome.minor))
+
+selectome.major.minor.one2one <-
+  dplyr::bind_rows(selectome.major, selectome.minor, selectome.one2one)
+
+selectome.major.minor.one2one$ExprCluster <- 
+  factor(selectome.major.minor.one2one$ExprCluster,
+         levels=c("major-favored","expression sharing","major-minor switch","singleton"))
+
+
+# Abbreviate cluster labels for plotting
+ClustCode <- 
+  c("major-favored"="major", "expression sharing"="sharing", "major-minor switch"="switch",
+    "singleton"="singleton")
+
+selectome.major.minor.one2one$ClustCode <-
+  vapply(selectome.major.minor.one2one$ExprCluster, FUN.VALUE=character(1), FUN=function(c) {
+    ClustCode[[c]]
+  })
+
+selectome.major.minor.one2one$ClustCode <-
+  factor(selectome.major.minor.one2one$ClustCode, levels=c("major","sharing","switch","singleton"))
+```
+
+
+### Compute average dN/dS per gene
+```{r}
+selectome.major.one2one.summary <- selectome.major.minor.one2one %>%
+  dplyr::group_by(GeneID, LOC, ExprCluster, ClustCode, Copy) %>%
+  #dplyr::filter(Copy!="minor") %>%
+  dplyr::summarise(
+    Mean_omega0 = mean(omega0)
+  ) %>%
+  dplyr::ungroup()
+
+# We cannot distinguish omega0 of the major and minor copies
+selectome.major.minor.one2one.summary <- selectome.major.minor.one2one %>%
+  dplyr::group_by(GeneID, LOC, ExprCluster, ClustCode, Copy) %>%
+  dplyr::summarise(
+    Mean_omega0 = mean(omega0)
+  ) %>%
+  dplyr::ungroup()
+```
+
+
+#### **Figure 6A - Figure S11A** - Boxplot
+```{r fig.width=9, fig.height=9}
+
+comparisons <- list(c("major","singleton"),
+                    c("sharing", "singleton"),
+                    c("switch","singleton"))
+
+
+custom_theme <- 
+  theme(plot.title=element_markdown(size=22, hjust=0.5),
+        strip.text=element_text(size=22),
+        axis.title=element_text(size=22),
+        axis.text.x=element_text(size=20),
+        axis.text.y=element_text(size=20),
+        panel.spacing=unit(1,"lines"),
+        legend.title=element_text(size=20),
+        legend.text=element_text(size=20))
+
+fill.colors <- 
+  c("major-favored"="#00B4F0","expression sharing"="#7CAE00",
+    "major-minor switch"="#C77CFF","singleton"="#D89000")
+
+
+# dN/dS without grouping
+ggplot(selectome.major.one2one,
+       aes(x=ClustCode, 
+           y=omega0, 
+           fill=ExprCluster)) +
+  stat_boxplot(geom='errorbar') +
+  geom_boxplot(notch=TRUE) +
+  scale_fill_manual(values=fill.colors) +
+  geom_hline(yintercept=median(selectome.major.one2one$omega0), 
+             linetype=2, size=0.3) +
+  #geom_line(aes(group=LOC), color="gray", size=0.5) +
+  #stat_compare_means(label="p", method="wilcox.test",
+  #                   label.y=-0.02, size=5) +
+  stat_compare_means(label="p", method="wilcox.test",
+                     comparisons=comparisons, size=7) +
+  #ylim(c(-0.05,1.05)) +
+  stat_summary(fun.data=annotate_median, geom="text", fun=median,
+               position=position_dodge(width=0.75), size=6) +
+  stat_summary(fun.data=annotate_n_bottom, geom="text", fun=median,
+               position=position_dodge(width=0.75), vjust=-0.2, size=7) +
+  labs(title="All clusters",
+       x="Gene category in zebrafish", 
+       y="dN/dS in zebrafish",
+       fill="Category") +
+  theme_bw() +
+  custom_theme
+
+
+## Figure 6A
+# Average dN/dS grouped by GeneID
+ggplot(selectome.major.one2one.summary,
+       aes(x=ClustCode, 
+           y=Mean_omega0, 
+           fill=ExprCluster)) +
+  stat_boxplot(geom='errorbar') +
+  geom_boxplot(notch=TRUE) +
+  scale_fill_manual(values=fill.colors) +
+  geom_hline(yintercept=median(selectome.major.one2one.summary$Mean_omega0), 
+             linetype=2, size=0.3) +
+  #geom_line(aes(group=LOC), color="gray", size=0.5) +
+  #stat_compare_means(label="p", method="wilcox.test",
+  #                   label.y=-0.02, size=5) +
+  stat_compare_means(label="p", method="wilcox.test",
+                     comparisons=comparisons, size=7) +
+  #ylim(c(-0.05,1.05)) +
+  stat_summary(fun.data=annotate_median, geom="text", fun=median,
+               position=position_dodge(width=0.75), size=6) +
+  stat_summary(fun.data=annotate_n_bottom, geom="text", fun=median,
+               position=position_dodge(width=0.75), vjust=-0.2, size=7) +
+  labs(title="All clusters",
+       x="Gene category in zebrafish", 
+       y="dN/dS in zebrafish",
+       fill="Category") +
+  theme_bw() +
+  custom_theme
+
+
+
+fill.colors <- c("Major"="#F8766D", "minor"="#00BFC4", "singleton"="#D89000")
+
+
+# dN/dS without grouping
+ggplot(selectome.major.minor.one2one,
+       aes(x=ClustCode, 
+           y=omega0, 
+           fill=Copy)) +
+  stat_boxplot(geom='errorbar') +
+  geom_boxplot(notch=TRUE) +
+  scale_fill_manual(values=fill.colors) +
+  geom_hline(yintercept=median(selectome.major.minor.one2one$omega0), 
+             linetype=2, size=0.3) +
+  #geom_line(aes(group=LOC), color="gray", size=0.5) +
+  stat_compare_means(label="p", method="wilcox.test",
+                     label.y=-0.02, size=7) +
+  stat_compare_means(label="p", method="wilcox.test",
+                     comparisons=comparisons, size=7) +
+  #ylim(c(-0.05,1.05)) +
+  stat_summary(fun.data=annotate_median, geom="text", fun=median,
+               position=position_dodge(width=0.75), size=6) +
+  #stat_summary(fun.data=annotate_n_bottom, geom="text", fun=median,
+  #             position=position_dodge(width=0.75), vjust=-0.2, size=7) +
+  labs(title="All clusters",
+       x="Gene category in zebrafish", 
+       y="dN/dS in zebrafish",
+       fill="Category") +
+  theme_bw() +
+  custom_theme
+
+
+## Figure S11A
+# Average dN/dS grouped by GeneID
+ggplot(selectome.major.minor.one2one.summary,
+       aes(x=ClustCode, 
+           y=Mean_omega0, 
+           fill=Copy)) +
+  stat_boxplot(geom='errorbar') +
+  geom_boxplot(notch=TRUE) +
+  scale_fill_manual(values=fill.colors) +
+  geom_hline(yintercept=median(selectome.major.minor.one2one.summary$Mean_omega0), 
+             linetype=2, size=0.3) +
+  #geom_line(aes(group=LOC), color="gray", size=0.5) +
+  stat_compare_means(label="p", method="wilcox.test",
+                     label.y=-0.02, size=7) +
+  stat_compare_means(label="p", method="wilcox.test",
+                     comparisons=comparisons, size=7) +
+  #ylim(c(-0.05,1.05)) +
+  stat_summary(fun.data=annotate_median, geom="text", fun=median,
+               position=position_dodge(width=0.75), size=6) +
+  #stat_summary(fun.data=annotate_n_bottom, geom="text", fun=median,
+  #             position=position_dodge(width=0.75), vjust=-0.2, size=7) +
+  labs(title="All clusters",
+       x="Gene category in zebrafish", 
+       y="dN/dS in zebrafish",
+       fill="Category") +
+  theme_bw() +
+  custom_theme
+
+```
+
+
+## GO enrichment
+
+### Pre-processing
+
+#### Convert Ensembl gene IDs to Entrez IDs
+```{r}
+ensembl.keys <- keys(org.Dr.eg.db, keytype="ENSEMBL")
+ensembl.to.entrez <- 
+  mapIds(org.Dr.eg.db, keys=ensembl.keys, column="ENTREZID", keytype="ENSEMBL", multiVals="first")
+```
+
+
+#### Remove genes with GO IDs not included in ontology
+```{r}
+entrez.to.go <- AnnotationDbi::select(
+  org.Dr.eg.db,
+  keys = keys(org.Dr.eg.db, keytype = "ENTREZID"),
+  columns = c("GO", "ONTOLOGY"),
+  keytype = "ENTREZID"
+)
+
+valid.go <- keys(GO.db, keytype = "GOID")
+
+# Filter out invalid GO IDs
+invalid.go <- entrez.to.go %>%
+  dplyr::filter(!GO %in% valid.go)
+
+ensembl.to.entrez.valid.go <- 
+  ensembl.to.entrez[!(ensembl.to.entrez %in% invalid.go$ENTREZID)]
+```
+
+
+#### Handle obsolete or missing GO ids
+
+#### Ensembl to Entrez mapping for each subset
+```{r}
+ohno.cat.entrez <- vector(mode="list",length=3)
+names(ohno.cat.entrez) <- c("major-favored","expression sharing","major-minor switch")
+
+for (ohno.cat in names(ohno.cat.entrez)) {
+  ohno.cat.entrez[[ohno.cat]] <- vector(mode="list",length=2)
+  names(ohno.cat.entrez[[ohno.cat]]) <- c("Major","Minor")
+  
+  for (copy in names(ohno.cat.entrez[[ohno.cat]])) {
+    ohno.cat.entrez[[ohno.cat]][[copy]] <- 
+      gar.zebrafish.triplets.cluster[,c("LOC",copy,"ExprCluster")] %>%
+      dplyr::filter(ExprCluster==ohno.cat)
+    
+    ohno.cat.entrez[[ohno.cat]][[copy]]$Entrez <-
+      apply(ohno.cat.entrez[[ohno.cat]][[copy]], MARGIN=1, function(r) {
+        if (r[[copy]] %in% names(ensembl.to.entrez.valid.go)) {
+          ensembl.to.entrez.valid.go[[r[[copy]]]]
+          } else { NA }
+        })
+    
+    ohno.cat.entrez[[ohno.cat]][[copy]] <-
+      ohno.cat.entrez[[ohno.cat]][[copy]][,c("ExprCluster","LOC",copy,"Entrez")]
+    
+    ohno.cat.entrez[[ohno.cat]][[copy]] <-
+      ohno.cat.entrez[[ohno.cat]][[copy]][
+        complete.cases(ohno.cat.entrez[[ohno.cat]][[copy]]),]
+    }
+}
+```
+
+
+### GOstats hypergeometric tests
+
+#### Background gene set
+```{r}
+ohno.background <-
+  c(ohno.cat.entrez[["major-favored"]][["Major"]]$Entrez,
+    ohno.cat.entrez[["major-favored"]][["Minor"]]$Entrez,
+    ohno.cat.entrez[["expression sharing"]][["Major"]]$Entrez,
+    ohno.cat.entrez[["expression sharing"]][["Minor"]]$Entrez,
+    ohno.cat.entrez[["major-minor switch"]][["Major"]]$Entrez,
+    ohno.cat.entrez[["major-minor switch"]][["Minor"]]$Entrez) 
+```
+
+
+#### Major-favored
+
+##### Define comparisons
+```{r}
+gostats.major.favored <- list()
+
+gostats.major.favored$foreground <-
+  c(ohno.cat.entrez[["major-favored"]][["Major"]]$Entrez,
+    ohno.cat.entrez[["major-favored"]][["Minor"]]$Entrez)
+
+gostats.major.favored$background <- ohno.background
+```
+
+
+##### Run GOstats pipeline
+```{r}
+gostats.major.favored$BP <- run_gostats_pipeline(
+  foreground=gostats.major.favored$foreground,
+  background=gostats.major.favored$background,
+  annotation=org.Dr.eg.db,
+  go.ontology="BP",
+  pvalue.cutoff=params$pvalue.cutoff
+)
+
+gostats.major.favored$MF <- run_gostats_pipeline(
+  foreground=gostats.major.favored$foreground,
+  background=gostats.major.favored$background,
+  annotation=org.Dr.eg.db,
+  go.ontology="MF",
+  pvalue.cutoff=params$pvalue.cutoff
+)
+```
+
+
+##### Combine results
+```{r}
+go.enrichment.major.favored <-
+  dplyr::bind_rows(
+    "BP"=gostats.major.favored$BP$over$summary[1:10,],
+    "MF"=gostats.major.favored$MF$over$summary[1:10,],
+    .id="GO"
+  )
+
+go.enrichment.major.favored <- 
+  go.enrichment.major.favored[order(go.enrichment.major.favored$GO,
+                             go.enrichment.major.favored$LogEnrichment),] 
+
+go.enrichment.major.favored$TermWrapped <- 
+  stringr::str_wrap(go.enrichment.major.favored$Term, width=30)
+
+go.enrichment.major.favored <-
+  go.enrichment.major.favored[,c("GO","GOBPID","GOMFID",
+                             "Pvalue","OddsRatio","ExpCount","Count","Size",
+                             "LogEnrichment","Term","TermWrapped")]
+```
+
+
+##### Bubble plot
+```{r fig.width=10, fig.height=5}
+ggplot(data=go.enrichment.major.favored,
+       aes(y=reorder(TermWrapped, LogEnrichment), x=LogEnrichment, size=Count, color=Pvalue)) +
+  geom_point(alpha=0.7) +
+  facet_wrap(vars(GO), ncol=2, scales="free_y") +
+  labs(title="Major-favored",
+       subtitle="Enrichment",
+       x="Log-Enrichment",
+       y="GO Term",
+       size="count",
+       color="p-value") +
+  theme_bw()
+```
+
+
+#### Expression sharing
+
+##### Define comparisons
+```{r}
+gostats.expr.sharing <- list()
+
+gostats.expr.sharing$foreground <-
+  c(ohno.cat.entrez[["expression sharing"]][["Major"]]$Entrez,
+    ohno.cat.entrez[["expression sharing"]][["Minor"]]$Entrez)
+
+gostats.expr.sharing$background <- ohno.background
+```
+
+
+##### Run GOstats pipeline
+```{r}
+gostats.expr.sharing$BP <- run_gostats_pipeline(
+  foreground=gostats.expr.sharing$foreground,
+  background=gostats.expr.sharing$background,
+  annotation=org.Dr.eg.db,
+  go.ontology="BP",
+  pvalue.cutoff=params$pvalue.cutoff
+)
+
+gostats.expr.sharing$MF <- run_gostats_pipeline(
+  foreground=gostats.expr.sharing$foreground,
+  background=gostats.expr.sharing$background,
+  annotation=org.Dr.eg.db,
+  go.ontology="MF",
+  pvalue.cutoff=params$pvalue.cutoff
+)
+```
+
+##### Combine results
+```{r}
+go.enrichment.expr.sharing <-
+  dplyr::bind_rows(
+    "BP"=gostats.expr.sharing$BP$over$summary[1:10,],
+    "MF"=gostats.expr.sharing$MF$over$summary[1:10,],
+    .id="GO"
+  )
+
+go.enrichment.expr.sharing <- 
+  go.enrichment.expr.sharing[order(go.enrichment.expr.sharing$GO,
+                             go.enrichment.expr.sharing$LogEnrichment),] 
+
+go.enrichment.expr.sharing$TermWrapped <- 
+  stringr::str_wrap(go.enrichment.expr.sharing$Term, width=30)
+
+go.enrichment.expr.sharing <-
+  go.enrichment.expr.sharing[,c("GO","GOBPID","GOMFID",
+                             "Pvalue","OddsRatio","ExpCount","Count","Size",
+                             "LogEnrichment","Term","TermWrapped")]
+```
+
+
+##### Bubble plot
+```{r fig.width=10, fig.height=5}
+ggplot(data=go.enrichment.expr.sharing,
+       aes(y=reorder(TermWrapped, LogEnrichment), x=LogEnrichment, size=Count, color=Pvalue)) +
+  geom_point(alpha=0.7) +
+  facet_wrap(vars(GO), ncol=2, scales="free_y") +
+  labs(title="Expression sharing",
+       subtitle="Enrichment",
+       x="Log-Enrichment",
+       y="GO Term",
+       size="count",
+       color="p-value") +
+  theme_bw()
+```
+
+
+
+#### Major-minor switch
+
+##### Define comparisons
+```{r}
+gostats.major.minor.switch <- list()
+
+gostats.major.minor.switch$foreground <-
+  c(ohno.cat.entrez[["major-minor switch"]][["Major"]]$Entrez,
+    ohno.cat.entrez[["major-minor switch"]][["Minor"]]$Entrez)
+
+gostats.major.minor.switch$background <- ohno.background
+```
+
+
+##### Run GOstats pipeline
+```{r}
+gostats.major.minor.switch$BP <- run_gostats_pipeline(
+  foreground=gostats.major.minor.switch$foreground,
+  background=gostats.major.minor.switch$background,
+  annotation=org.Dr.eg.db,
+  go.ontology="BP",
+  pvalue.cutoff=params$pvalue.cutoff
+)
+
+gostats.major.minor.switch$MF <- run_gostats_pipeline(
+  foreground=gostats.major.minor.switch$foreground,
+  background=gostats.major.minor.switch$background,
+  annotation=org.Dr.eg.db,
+  go.ontology="MF",
+  pvalue.cutoff=params$pvalue.cutoff
+)
+```
+
+
+##### Combine results
+```{r}
+go.enrichment.major.minor.switch <-
+  dplyr::bind_rows(
+    "BP"=gostats.major.minor.switch$BP$over$summary[1:10,],
+    "MF"=gostats.major.minor.switch$MF$over$summary[1:10,],
+    .id="GO"
+  )
+
+go.enrichment.major.minor.switch <- 
+  go.enrichment.major.minor.switch[order(go.enrichment.major.minor.switch$GO,
+                             go.enrichment.major.minor.switch$LogEnrichment),] 
+
+go.enrichment.major.minor.switch$TermWrapped <- 
+  stringr::str_wrap(go.enrichment.major.minor.switch$Term, width=30)
+
+go.enrichment.major.minor.switch <-
+  go.enrichment.major.minor.switch[,c("GO","GOBPID","GOMFID",
+                             "Pvalue","OddsRatio","ExpCount","Count","Size",
+                             "LogEnrichment","Term","TermWrapped")]
+```
+
+
+##### Bubble plot
+```{r fig.width=10, fig.height=5}
+ggplot(data=go.enrichment.major.minor.switch,
+       aes(y=reorder(TermWrapped, LogEnrichment), x=LogEnrichment, size=Count, color=Pvalue)) +
+  geom_point(alpha=0.7) +
+  facet_wrap(vars(GO), ncol=2, scales="free_y") +
+  labs(title="Major-minor switch",
+       subtitle="Enrichment",
+       x="Log-Enrichment",
+       y="GO Term",
+       size="count",
+       color="p-value") +
+  theme_bw()
+```
+
+
+# Save
+
+## GO Enrichment
+```{r save-objects}
+output.path <- file.path(params$output.rds.path, basedir)
+
+if (!dir.exists(output.path)) { dir.create(output.path, recursive=TRUE, showWarnings=FALSE) }
+
+
+# Export results for GO-Figure!
+
+## Major-favored
+write.table(gostats.major.favored$BP$over$summary[,c("GOBPID","Pvalue")],
+            file.path(output.path, "major_favored_BP_over.txt"),
+            quote=FALSE, row.names=FALSE, col.names=FALSE, sep="\t")
+
+write.table(gostats.major.favored$BP$under$summary[,c("GOBPID","Pvalue")],
+            file.path(output.path, "major_favored_BP_under.txt"),
+            quote=FALSE, row.names=FALSE, col.names=FALSE, sep="\t")
+
+write.table(gostats.major.favored$MF$over$summary[,c("GOMFID","Pvalue")],
+            file.path(output.path, "major_favored_MF_over.txt"),
+            quote=FALSE, row.names=FALSE, col.names=FALSE, sep="\t")
+
+write.table(gostats.major.favored$MF$under$summary[,c("GOMFID","Pvalue")],
+            file.path(output.path, "major_favored_MF_under.txt"),
+            quote=FALSE, row.names=FALSE, col.names=FALSE, sep="\t")
+
+
+## Expression sharing
+write.table(gostats.expr.sharing$BP$over$summary[,c("GOBPID","Pvalue")],
+            file.path(output.path, "expression_sharing_BP_over.txt"),
+            quote=FALSE, row.names=FALSE, col.names=FALSE, sep="\t")
+
+write.table(gostats.expr.sharing$BP$under$summary[,c("GOBPID","Pvalue")],
+            file.path(output.path, "expression_sharing_BP_under.txt"),
+            quote=FALSE, row.names=FALSE, col.names=FALSE, sep="\t")
+
+write.table(gostats.expr.sharing$MF$over$summary[,c("GOMFID","Pvalue")],
+            file.path(output.path, "expression_sharing_MF_over.txt"),
+            quote=FALSE, row.names=FALSE, col.names=FALSE, sep="\t")
+
+write.table(gostats.expr.sharing$MF$under$summary[,c("GOMFID","Pvalue")],
+            file.path(output.path, "expression_sharing_MF_under.txt"),
+            quote=FALSE, row.names=FALSE, col.names=FALSE, sep="\t")
+
+
+## Major-minor switch
+write.table(gostats.major.minor.switch$BP$over$summary[,c("GOBPID","Pvalue")],
+            file.path(output.path, "major_minor_switch_BP_over.txt"),
+            quote=FALSE, row.names=FALSE, col.names=FALSE, sep="\t")
+
+write.table(gostats.major.minor.switch$BP$under$summary[,c("GOBPID","Pvalue")],
+            file.path(output.path, "major_minor_switch_BP_under.txt"),
+            quote=FALSE, row.names=FALSE, col.names=FALSE, sep="\t")
+
+write.table(gostats.major.minor.switch$MF$over$summary[,c("GOMFID","Pvalue")],
+            file.path(output.path, "major_minor_switch_MF_over.txt"),
+            quote=FALSE, row.names=FALSE, col.names=FALSE, sep="\t")
+
+write.table(gostats.major.minor.switch$MF$under$summary[,c("GOMFID","Pvalue")],
+            file.path(output.path, "major_minor_switch_MF_under.txt"),
+            quote=FALSE, row.names=FALSE, col.names=FALSE, sep="\t")
+```
+
+
+## Figures
+```{r}
+# Figures
+## Figure 6B, Figure S11B
+saveRDS(jack.bind.ohno.clusters.grouped,
+        file.path(output.path, 
+                  paste("jack.bind.ohno.clusters.grouped", 
+                        paste0("tau", params$tau.cutoff, ".rds"), sep="_")))
+
+
+## Figure 6C
+saveRDS(tau.major.minor.one2one.outgroup,
+        file.path(output.path, 
+                  paste("tau.major.minor.one2one.outgroup", 
+                        paste0("tau", params$tau.cutoff, ".rds"), sep="_")))
+
+
+## Figure 6A
+saveRDS(selectome.major.one2one.summary,
+        file.path(output.path, 
+                  paste("selectome.major.one2one.summary", 
+                        paste0("tau", params$tau.cutoff, ".rds"), sep="_")))
+
+
+## Figure S11A
+saveRDS(selectome.major.minor.one2one.summary,
+        file.path(output.path, 
+                  paste("selectome.major.minor.one2one.summary", 
+                        paste0("tau", params$tau.cutoff, ".rds"), sep="_")))
+
+```
+
+
